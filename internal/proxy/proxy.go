@@ -1,17 +1,16 @@
 package proxy
 
 import (
-	"bufio"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
+
+	"github.com/gabriel/tetherrev/internal/adblock"
 )
 
 // Options controls the optional host-side HTTP proxy. It is off by default;
@@ -37,29 +36,25 @@ func New(opts Options) *Server {
 }
 
 func (s *Server) Start() error {
-	handler := &handler{opts: s.opts, rp: &httputil.ReverseProxy{
-		Director: func(req *http.Request) {
-			req.URL.Scheme = "http"
-			if req.URL.Port() == "443" || req.URL.Scheme == "https" {
-				req.URL.Scheme = "https"
-			}
-		},
-		Transport: &http.Transport{
-			Proxy: nil,
-			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
-			ForceAttemptHTTP2: true,
-		},
+	base := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2: true,
+	}
+	rp := &httputil.ReverseProxy{
+		Transport: &rewriteRoundTripper{base: base, opts: s.opts},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			http.Error(w, "TetherRev proxy: "+err.Error(), http.StatusBadGateway)
 		},
-	}}
+	}
+	h := &handler{opts: s.opts, rp: rp}
 	s.srv = &http.Server{
 		Addr:              s.opts.Addr,
-		Handler:           handler,
+		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	ln, err := net.Listen("tcp", s.opts.Addr)
@@ -88,8 +83,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !r.URL.IsAbs() {
-		// A proxy request must be absolute; a direct hit gets a small status
-		// page instead of a confusing error.
 		if r.URL.Path == "/" {
 			fmt.Fprintln(w, "TetherRev optional proxy is running.")
 			return
@@ -97,12 +90,16 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "TetherRev proxy: absolute URL required", http.StatusBadRequest)
 		return
 	}
+	if h.opts.Adblock && adblock.Blocked(r.URL.Hostname()) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	h.rp.ServeHTTP(w, r)
 }
 
 func (h *handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	dest := r.Host
-	if !strings.Contains(dest, ":") {
+	if _, _, err := net.SplitHostPort(dest); err != nil {
 		dest += ":443"
 	}
 	up, err := net.DialTimeout("tcp", dest, 10*time.Second)
@@ -131,7 +128,7 @@ func (h *handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	_ = client.Close()
 }
 
-// ServeStatus is a tiny diagnostic listener bound to the host-side address.
+// StatusHandler serves a tiny JSON status document.
 func StatusHandler(state func() map[string]any) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -149,11 +146,3 @@ func StatusHandler(state func() map[string]any) http.Handler {
 	})
 	return mux
 }
-
-// HopHeaders returns the hop-by-hop header list used when relaying.
-func HopHeaders() []string {
-	return []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"}
-}
-
-var _ = bufio.NewReader
-var _ = url.URL{}
