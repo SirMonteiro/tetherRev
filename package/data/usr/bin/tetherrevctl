@@ -1,0 +1,27 @@
+#!/bin/sh
+# tetherrevctl - tiny CLI for the TetherRev preference domain.
+set -u
+DOMAIN="net.tetherrev.tetherrev"
+case "${1:-}" in
+    on)  defaults write "$DOMAIN" Enabled -bool true ;;
+    off) defaults write "$DOMAIN" Enabled -bool false ;;
+    wan-on)  defaults write "$DOMAIN" WAN -bool true ;;
+    wan-off) defaults write "$DOMAIN" WAN -bool false ;;
+    iface)
+        [ $# -ge 2 ] || { echo "usage: tetherrevctl iface en2|auto" >&2; exit 2; }
+        defaults write "$DOMAIN" Interface -string "$2"
+        ;;
+    status)
+        echo "Enabled: $(defaults read "$DOMAIN" Enabled 2>/dev/null || echo 0)"
+        echo "WAN:     $(defaults read "$DOMAIN" WAN 2>/dev/null || echo 1)"
+        echo "Iface:   $(defaults read "$DOMAIN" Interface 2>/dev/null || echo auto)"
+        echo "--- interfaces ---"
+        ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' || true
+        echo "--- default route ---"
+        route -n get default 2>/dev/null || true
+        ;;
+    *)
+        echo "usage: tetherrevctl {on|off|wan-on|wan-off|iface <name>|status}" >&2
+        exit 2
+        ;;
+esac

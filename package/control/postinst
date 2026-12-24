@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+mkdir -p /var/mobile/Media/TetherRev
+chown mobile:mobile /var/mobile/Media/TetherRev 2>/dev/null || true
+chmod 0755 /var/mobile/Media/TetherRev 2>/dev/null || true
+chmod 0755 /usr/bin/tetherrevd /usr/bin/tetherrevctl 2>/dev/null || true
+chmod 0644 /Library/PreferenceLoader/Preferences/TetherRev.plist 2>/dev/null || true
+chmod 0644 /Library/LaunchDaemons/com.tetherrev.tetherrevd.plist 2>/dev/null || true
+if command -v launchctl >/dev/null 2>&1; then
+  launchctl unload -w /Library/LaunchDaemons/com.tetherrev.tetherrevd.plist >/dev/null 2>&1 || true
+  launchctl load   -w /Library/LaunchDaemons/com.tetherrev.tetherrevd.plist >/dev/null 2>&1 || true
+fi
+killall -HUP SpringBoard >/dev/null 2>&1 || true
+echo "TetherRev installed. Start the host with: tetherrev"
+exit 0
