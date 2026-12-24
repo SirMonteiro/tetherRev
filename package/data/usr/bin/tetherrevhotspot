@@ -1,0 +1,18 @@
+#!/bin/sh
+# TetherRev resolver: Small helper that asks iOS to enable the native hotspot
+# (Netrb global service state) so the USB NCM interface moves out of
+# NO-CARRIER without needing a TetherMe install.
+#
+# The actual enable is performed by TetherRev.dylib. This script is useful from
+# an SSH shell and for diagnostics.
+
+set -u
+
+if [ "$(id -u)" != "0" ]; then
+    echo "tetherrevhotspot: must run as root" >&2
+    exit 1
+fi
+
+notifyutil -p com.tetherrev.hotspot-enable 2>/dev/null || \
+    killall -USR1 SpringBoard 2>/dev/null || true
+echo "TetherRev: requested hotspot enable"

@@ -1,0 +1,10 @@
+This 32-bit ARM dylib was built for TetherRev and is loaded by MobileSubstrate.
+The build host does not ship a macOS ld64, so the TetherRev project links its
+two armv7 dylibs with scripts/macho_link.py. That tool is intentionally limited
+to TetherRev's own object shape and is not a general linker.
+
+If the linker refuses or the dylib fails to load, install TetherRev with just
+the shell/plist payload (scripts/package_deb.sh automatically falls back when
+build/device/*.dylib is absent). In that fallback the Settings pane still
+appears and writes the preference domain; the Netrb hotspot step can be run
+once from tetherrevhotspot over SSH.

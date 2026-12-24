@@ -2,150 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>title</key>
-	<string>TetherRev</string>
-	<key>items</key>
-	<array>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Reverse Tethering</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Enable TetherRev</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>net.tetherrev.tetherrev</string>
-			<key>key</key>
-			<string>Enabled</string>
-			<key>PostNotification</key>
-			<string>net.tetherrev.preferences</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Reverse WAN (internet via PC)</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>net.tetherrev.tetherrev</string>
-			<key>key</key>
-			<string>WAN</string>
-			<key>PostNotification</key>
-			<string>net.tetherrev.preferences</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>label</key>
-			<string>USB interface</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>default</key>
-			<string>auto</string>
-			<key>defaults</key>
-			<string>net.tetherrev.tetherrev</string>
-			<key>key</key>
-			<string>Interface</string>
-			<key>values</key>
-			<array>
-				<string>auto</string>
-				<string>en0</string>
-				<string>en1</string>
-				<string>en2</string>
-				<string>en3</string>
-				<string>en4</string>
-				<string>en5</string>
-			</array>
-			<key>titles</key>
-			<array>
-				<string>Auto</string>
-				<string>en0</string>
-				<string>en1</string>
-				<string>en2</string>
-				<string>en3</string>
-				<string>en4</string>
-				<string>en5</string>
-			</array>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Optional host features</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Use host proxy (images / rewrite / adblock)</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>net.tetherrev.tetherrev</string>
-			<key>key</key>
-			<string>Proxy</string>
-			<key>PostNotification</key>
-			<string>net.tetherrev.preferences</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Image conversion (host proxy)</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>net.tetherrev.tetherrev</string>
-			<key>key</key>
-			<string>ImageConvert</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Certificate handling (host proxy)</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>net.tetherrev.tetherrev</string>
-			<key>key</key>
-			<string>CertHandling</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Notes</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSTitleValueCell</string>
-			<key>label</key>
-			<string>Host address</string>
-			<key>value</key>
-			<string>10.43.0.1/24</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSTitleValueCell</string>
-			<key>label</key>
-			<string>Device address</string>
-			<key>value</key>
-			<string>10.43.0.2/24</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>WAN off is enforced locally by removing the default route.</string>
-		</dict>
-	</array>
+	<key>entry</key>
+	<dict>
+		<key>cell</key>
+		<string>PSLinkCell</string>
+		<key>detail</key>
+		<string>TetherRevController</string>
+		<key>isController</key>
+		<true/>
+		<key>label</key>
+		<string>TetherRev</string>
+	</dict>
 </dict>
 </plist>

@@ -1,101 +1,54 @@
 # TetherRev
 
-**TetherRev** is a free, open-source Cydia/PreferenceLoader package for legacy jailbroken iOS devices. It turns the USB CDC-NCM Ethernet link into a normal IPv4 LAN and can optionally reverse-tether internet access from your computer. No license, no account, no proxy required for the base path.
+**TetherRev** is a free, open-source Cydia/PreferenceLoader package for legacy jailbroken iOS devices. It turns the USB CDC-NCM link into a normal IPv4 LAN, clears the `NO-CARRIER` state through the same Netrb path TetherMe uses, and can optionally reverse-tether internet from your computer.
 
-For the iPad 2 + CachyOS setup this was built against, the result is:
+## Settings
 
-- device gets `10.43.0.2/24` on its USB Ethernet interface,
-- host gets `10.43.0.1/24`,
-- DHCP and DNS are served by the host at `10.43.0.1`,
-- TCP, UDP, and QUIC work normally,
-- WAN access is optional and implemented with host `iptables` NAT,
-- WAN-off is a plain LAN with no default route on the device.
+The primary controls live in **Settings → TetherRev**:
 
-## Why another reverse-tether tool?
+- **Enable TetherRev** — starts the daemon and enables the native hotspot
+- **Reverse WAN (internet via PC)** — default on; turn off for LAN-only
+- **USB interface** — `auto`, or a fixed `en*` name
+- **Use host proxy** — optional, off by default
+- **Image conversion** / **Certificate handling** — optional host-proxy features
 
-TetherBack is a great compatibility layer for iOS 3-9, but it transports traffic through a user-space multiplexer and configd proxy. That is ideal for proxy-aware legacy apps, but it cannot carry QUIC end-to-end and requires an HTTP/SOCKS proxy plus a MobileSubstrate tweak.
+No PC or iPad terminal is required for normal use. `tetherrevctl` is provided as an optional CLI.
 
-TetherRev starts from the kernel interface that already exists on the device. The host assigns an address and runs DHCP; the device just brings the interface up. That gives a standard stack with no proxy in the data path.
+## What it does
 
-TetherMe was used as a reference for the Settings integration and Netrb-side behavior. TetherRev contains no license verification and no TetherMe code.
+- `TetherRev.dylib` calls Netrb global service state (`0x3ff` on, `0x3fe` off) and MobileWiFi MIS discovery. That is the step that makes the host USB interface leave `NO-CARRIER`.
+- `TetherRevUI.dylib` provides the editable Settings controller.
+- `tetherrevd` assigns `10.43.0.2/24` to the iOS USB interface, sets DNS to `10.43.0.1`, and manages the default route.
+- The host assigns `10.43.0.1/24`, serves DHCP/DNS, and optionally runs `iptables` NAT for `10.43.0.0/24`.
 
-## Package contents
+## Addresses
 
-```text
-/usr/bin/tetherrevd                              LaunchDaemon shell daemon
-/usr/bin/tetherrevctl                            CLI for toggles/status
-/Library/LaunchDaemons/com.tetherrev.tetherrevd.plist
-/Library/PreferenceLoader/Preferences/TetherRev.plist   Settings pane
-/var/mobile/Media/TetherRev/                      state, logs, route/DNS backups
-```
-
-## Settings toggles
-
-- **Enable TetherRev** — starts the daemon and configures the USB interface.
-- **Reverse WAN** — installs a default route to `10.43.0.1`. Turn this off for LAN-only operation.
-- **USB interface** — `auto` or a fixed `en*` name.
-- **Use host proxy** — optional; enables the host HTTP proxy for image conversion, rewriting, and ad blocking.
-- **Image conversion** / **Certificate handling** — reserved for the optional host proxy.
-
-The daemon is started by launchd and polls the preference domain `net.tetherrev.tetherrev`.
+| Side | Address |
+|---|---|
+| Host USB | `10.43.0.1/24` |
+| Device USB | `10.43.0.2/24` |
+| DHCP lease | fixed `10.43.0.2` |
+| DNS | `10.43.0.1` |
 
 ## Host
 
 ```sh
 go build -o build/tetherrev ./cmd/tetherrev
-sudo ./build/tetherrev                 # WAN on
-sudo ./build/tetherrev --no-wan        # LAN only
-sudo ./build/tetherrev --proxy         # optional HTTP proxy at 10.43.0.1:8080
+sudo ./build/tetherrev            # WAN on
+sudo ./build/tetherrev --no-wan   # LAN only
 ```
 
-The host finds the USB interface automatically (ipheth / cdc_ncm / cdc_ether) or accepts `--iface`.
+The host auto-detects `ipheth`, `cdc_ncm`, `cdc_ether`, `rndis_host`, or `usbnet`, or accepts `--iface`.
 
-Host requirements:
-
-- Linux with `ip`, `iptables`, and `sysctl`
-- root, because the host adds an address, starts DHCP on port 67, and (optionally) changes NAT
-
-`tetherrev --status` and `tetherrev --cleanup` are provided for scripting.
-
-## Device requirements
-
-- Jailbroken rootful iOS 7-9 (`armv7` / `armv7s` tested target: iPad 2, iOS 9.3.5)
-- PreferenceLoader for the Settings pane
-- A USB Ethernet interface exposed by iOS (`en2`, `en3`, or similar)
-
-The base package is pure shell and plist, so it does **not** need an iPhoneOS SDK or a binary tweak. That keeps the install reversible and license-free.
-
-## Install
-
-Build the package:
+## Build
 
 ```sh
 ./scripts/package_deb.sh
 ```
 
-Then install `dist/com.tetherrev.tetherrev_1.0.0_iphoneos-arm.deb` with Cydia, Filza, or:
+Produces `dist/com.tetherrev.tetherrev_1.0.1_iphoneos-arm.deb`.
 
-```sh
-dpkg -i dist/com.tetherrev.tetherrev_1.0.0_iphoneos-arm.deb
-```
-
-## Local test
-
-```sh
-./scripts/local_test.sh enp2s0f0u3c4i2
-```
-
-Then on the device:
-
-```sh
-tetherrevctl on
-tetherrevctl status
-ifconfig en2 10.43.0.2 netmask 255.255.255.0 up
-route add default 10.43.0.1
-ping 10.43.0.1
-```
-
-The daemon does the `ifconfig`/route work itself when the toggle is on, but the manual commands are useful for diagnosing.
+The device dylibs are optional. If `scripts/build_device.sh` cannot link them on your host, the shell/plist package still builds and `tetherrevhotspot` can perform the one-shot Netrb step.
 
 ## Uninstall
 
@@ -103,18 +56,8 @@ The daemon does the `ifconfig`/route work itself when the toggle is on, but the 
 dpkg -r com.tetherrev.tetherrev
 ```
 
-The package restores DNS and the default route, stops the daemon, and removes its state directory.
+`prerm` restores the default route and DNS and stops `tetherrevd`.
 
-## Optional host proxy
+## License
 
-The proxy is deliberately off by default. It is only useful if you want:
-
-- image downscaling for legacy Safari,
-- content rewriting,
-- ad/tracker blocking.
-
-Those transformations need TLS termination and are not compatible with end-to-end QUIC/TLS. Normal TCP/UDP/QUIC does not use the proxy.
-
-## FOSS
-
-TetherRev is MIT licensed. No license server, no activation, no telemetry.
+MIT. No license server, no activation, no telemetry.
