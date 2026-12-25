@@ -32,4 +32,4 @@ if [ "$(id -u)" = 0 ]; then
 else
     defaults write "$DOMAIN" "$key" "$type" "$value" || exit 1
 fi
-notifyutil -p net.tetherrev.preferences
+/usr/bin/tetherrevdhcp --notify

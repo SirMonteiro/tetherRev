@@ -1,10 +1,5 @@
 #line 1 "device/src/TetherRevTweak.xm"
 
-
-
-
-
-
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #include <objc/runtime.h>
@@ -16,10 +11,17 @@
 
 typedef void *NETRBClientRef;
 typedef NETRBClientRef (*NETRBClientCreate_t)(CFAllocatorRef, dispatch_queue_t, void *);
-typedef int (*NETRBClientGetGlobalServiceState_t)(NETRBClientRef, uint32_t *, void **);
+typedef int (*NETRBClientGetGlobalServiceState_t)(NETRBClientRef, uint32_t *, uint32_t *);
 typedef int (*NETRBClientSetGlobalServiceState_t)(NETRBClientRef, uint32_t);
 typedef void (*NETRBClientDestroy_t)(NETRBClientRef);
 typedef int (*WiFiManagerClientSetMISDiscoveryState_t)(void *, int, int);
+
+@interface MISManager : NSObject
++ (instancetype)sharedManager;
+- (void)authenticate;
+- (BOOL)getState:(int *)state andReason:(int *)reason;
+- (void)setState:(int)state;
+@end
 
 static NETRBClientCreate_t pCreate;
 static NETRBClientGetGlobalServiceState_t pGetState;
@@ -27,7 +29,6 @@ static NETRBClientSetGlobalServiceState_t pSetState;
 static NETRBClientDestroy_t pDestroy;
 static WiFiManagerClientSetMISDiscoveryState_t pSetDiscovery;
 
-static int gApplied = -1;
 static int gToken = -1;
 
 static void tb_log(NSString *fmt, ...) {
@@ -62,13 +63,27 @@ static void tb_load(void) {
     if (wifi) pSetDiscovery = (WiFiManagerClientSetMISDiscoveryState_t)dlsym(wifi, "_WiFiManagerClientSetMISDiscoveryState");
 }
 
-static void tb_apply(BOOL on) {
+static void tb_authenticate_mis(void) {
+    Class mis = objc_getClass("MISManager");
+    if (!mis) {
+        NSBundle *wms = [NSBundle bundleWithPath:@"/System/Library/PreferenceBundles/WirelessModemSettings.bundle"];
+        [wms load];
+        mis = objc_getClass("MISManager");
+    }
+    if (!mis || !class_getClassMethod(mis, @selector(sharedManager))) return;
+    id manager = [mis sharedManager];
+    if ([manager respondsToSelector:@selector(authenticate)]) {
+        [manager authenticate];
+        tb_log(@"requested MIS authentication");
+    }
+}
+
+static void tb_apply_attempt(BOOL on, int retriesLeft) {
     tb_load();
     if (!pCreate || !pSetState) {
         tb_log(@"Netrb unavailable");
         return;
     }
-    if (gApplied == (on ? 1 : 0)) return;
     dispatch_queue_t q = dispatch_queue_create("com.tetherrev.netrb", NULL);
     NETRBClientRef client = pCreate(kCFAllocatorDefault, q, NULL);
     if (!client) {
@@ -76,7 +91,19 @@ static void tb_apply(BOOL on) {
         return;
     }
     uint32_t state = 0;
-    if (pGetState) (void)pGetState(client, &state, NULL);
+    uint32_t reason = 0;
+    if (pGetState) (void)pGetState(client, &state, &reason);
+
+    uint32_t desired = on ? 0x3ff : 0x3fe;
+    if (state == desired) {
+        if (pDestroy) pDestroy(client);
+        return;
+    }
+
+    if (on && state != 0x3fe) {
+        tb_authenticate_mis();
+    }
+
     if (on) {
         if (pSetDiscovery) (void)pSetDiscovery(client, 1, 0);
         (void)pSetState(client, 0x3ff);
@@ -84,14 +111,29 @@ static void tb_apply(BOOL on) {
         (void)pSetState(client, 0x3fe);
         if (pSetDiscovery) (void)pSetDiscovery(client, 0, 1);
     }
+
+    uint32_t afterState = 0;
+    uint32_t afterReason = 0;
+    if (pGetState) (void)pGetState(client, &afterState, &afterReason);
     if (pDestroy) pDestroy(client);
-    gApplied = on ? 1 : 0;
-    tb_log(@"hotspot %@ (was %u)", on ? @"on" : @"off", state);
+
+    tb_log(@"hotspot %@ (was %u reason %u, now %u reason %u)",
+           on ? @"on" : @"off", state, reason, afterState, afterReason);
+
+    if (on && afterState != 0x3ff && retriesLeft > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            CFPreferencesAppSynchronize(CFSTR("net.tetherrev.tetherrev"));
+            if (tb_preference(CFSTR("Enabled"), NO)) {
+                tb_apply_attempt(YES, retriesLeft - 1);
+            }
+        });
+    }
 }
 
 static void tb_refresh(void) {
     CFPreferencesAppSynchronize(CFSTR("net.tetherrev.tetherrev"));
-    tb_apply(tb_preference(CFSTR("Enabled"), NO));
+    tb_apply_attempt(tb_preference(CFSTR("Enabled"), NO), 3);
 }
 
 @interface SBStatusBarStateAggregator : NSObject
@@ -134,7 +176,6 @@ static void tb_hook_blue_bar(void) {
     gStatusBarAggregator = aggregator;
 }
 
-
 #include <substrate.h>
 #if defined(__clang__)
 #if __has_feature(objc_arc)
@@ -158,10 +199,10 @@ static void tb_hook_blue_bar(void) {
 __asm__(".linker_option \"-framework\", \"CydiaSubstrate\"");
 
 @class SpringBoard; @class Preferences;
-static void (*_logos_orig$_ungrouped$SpringBoard$applicationDidFinishLaunching$)(_LOGOS_SELF_TYPE_NORMAL SpringBoard* _LOGOS_SELF_CONST, SEL, id); static void _logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL SpringBoard* _LOGOS_SELF_CONST, SEL, id); static void (*_logos_orig$_ungrouped$Preferences$applicationDidFinishLaunching$)(_LOGOS_SELF_TYPE_NORMAL Preferences* _LOGOS_SELF_CONST, SEL, id); static void _logos_method$_ungrouped$Preferences$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL Preferences* _LOGOS_SELF_CONST, SEL, id);
-
-#line 136 "device/src/TetherRevTweak.xm"
-
+static void (*_logos_orig$_ungrouped$SpringBoard$applicationDidFinishLaunching$)(_LOGOS_SELF_TYPE_NORMAL SpringBoard* _LOGOS_SELF_CONST, SEL, id);
+static void _logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL SpringBoard* _LOGOS_SELF_CONST, SEL, id);
+static void (*_logos_orig$_ungrouped$Preferences$applicationDidFinishLaunching$)(_LOGOS_SELF_TYPE_NORMAL Preferences* _LOGOS_SELF_CONST, SEL, id);
+static void _logos_method$_ungrouped$Preferences$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL Preferences* _LOGOS_SELF_CONST, SEL, id);
 
 static void _logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL SpringBoard* _LOGOS_SELF_CONST __unused self, SEL __unused _cmd, id app) {
     _logos_orig$_ungrouped$SpringBoard$applicationDidFinishLaunching$(self, _cmd, app);
@@ -175,18 +216,21 @@ static void _logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$(
     });
 }
 
-
-
-
-
 static void _logos_method$_ungrouped$Preferences$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL Preferences* _LOGOS_SELF_CONST __unused self, SEL __unused _cmd, id app) {
     _logos_orig$_ungrouped$Preferences$applicationDidFinishLaunching$(self, _cmd, app);
     tb_refresh();
 }
 
-
-
 static __attribute__((constructor)) void _logosLocalCtor_a40d8748(int __attribute__((__unused__)) argc, char __attribute__((__unused__)) **argv, char __attribute__((__unused__)) **envp) {
     if (objc_getClass("SpringBoard")) tb_hook_blue_bar();
-    {Class _logos_class$_ungrouped$SpringBoard = objc_getClass("SpringBoard"); { MSHookMessageEx(_logos_class$_ungrouped$SpringBoard, @selector(applicationDidFinishLaunching:), (IMP)&_logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$, (IMP*)&_logos_orig$_ungrouped$SpringBoard$applicationDidFinishLaunching$);}Class _logos_class$_ungrouped$Preferences = objc_getClass("Preferences"); { MSHookMessageEx(_logos_class$_ungrouped$Preferences, @selector(applicationDidFinishLaunching:), (IMP)&_logos_method$_ungrouped$Preferences$applicationDidFinishLaunching$, (IMP*)&_logos_orig$_ungrouped$Preferences$applicationDidFinishLaunching$);}}
+    {
+        Class _logos_class$_ungrouped$SpringBoard = objc_getClass("SpringBoard");
+        if (_logos_class$_ungrouped$SpringBoard) {
+            MSHookMessageEx(_logos_class$_ungrouped$SpringBoard, @selector(applicationDidFinishLaunching:), (IMP)&_logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$, (IMP*)&_logos_orig$_ungrouped$SpringBoard$applicationDidFinishLaunching$);
+        }
+        Class _logos_class$_ungrouped$Preferences = objc_getClass("Preferences");
+        if (_logos_class$_ungrouped$Preferences) {
+            MSHookMessageEx(_logos_class$_ungrouped$Preferences, @selector(applicationDidFinishLaunching:), (IMP)&_logos_method$_ungrouped$Preferences$applicationDidFinishLaunching$, (IMP*)&_logos_orig$_ungrouped$Preferences$applicationDidFinishLaunching$);
+        }
+    }
 }

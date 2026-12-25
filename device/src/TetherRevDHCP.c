@@ -414,6 +414,7 @@ static size_t buildEthernetDhcpFrame(uint8_t *frame, size_t capacity,
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <notify.h>
 #include <stdlib.h>
 #include <sys/ioccom.h>
 #include <sys/ioctl.h>
@@ -776,6 +777,10 @@ static ssize_t sendReply(int fd, Reply *reply) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--preferences")) {
         return printPreferences();
+    }
+    if (argc == 2 && !strcmp(argv[1], "--notify")) {
+        return notify_post("net.tetherrev.preferences") == NOTIFY_STATUS_OK
+             ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (argc != 2) {
         fprintf(stderr, "usage: tetherrevdhcp USB_INTERFACE\n");

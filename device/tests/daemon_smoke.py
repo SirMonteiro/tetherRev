@@ -90,7 +90,7 @@ case "$cmd" in
     echo "dns-restore" >>"$TESTROOT/events"
     ;;
 *'d.add ServerAddresses * '*)
-    servers=$(printf '%s\n' "$cmd" | awk '/d\.add ServerAddresses \*/ {sub(/^.*\* /, ""); print}')
+    servers=$(printf '%s\n' "$cmd" | sed -n 's/^d\.add ServerAddresses \* //p')
     printf '<dictionary> {\n  ServerAddresses : <array> {\n    0 : %s\n  }\n}\n' "$servers" >"$TESTROOT/dns_global"
     echo "dns-set $servers" >>"$TESTROOT/events"
     ;;
@@ -102,6 +102,8 @@ case "$cmd" in
     rm -f "$TESTROOT/dns_backup"
     ;;
 esac''',
+        'awk': 'echo "unexpected-awk-call" >>"$TESTROOT/events"; exit 127',
+        'gawk': 'echo "unexpected-gawk-call" >>"$TESTROOT/events"; exit 127',
         'logger': 'exit 0',
         'sleep': 'exec /usr/bin/sleep 0.04',
     }
@@ -182,7 +184,8 @@ esac''',
                 '        member: en1 flags=3\n'
             )
             await_event('dhcp-start bridge100', 3)
-            print('PASS iOS9 memberless bridge100 LAN, WAN DHCP 10.42.0.1->10.42.1.1 transition, restore to 192.168.1.1, and mixed-member guard')
+            assert 'unexpected-' not in events.read_text()
+            print('PASS iOS9 memberless bridge100 LAN (no awk), WAN DHCP 10.42.0.1->10.42.1.1 transition, restore to 192.168.1.1, and mixed-member guard')
         finally:
             proc.terminate()
             proc.wait(timeout=5)

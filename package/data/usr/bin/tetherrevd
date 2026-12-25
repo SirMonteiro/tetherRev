@@ -1,6 +1,8 @@
 #!/bin/sh
 set -u
 umask 077
+PATH="${PATH:+$PATH:}/usr/sbin:/sbin:/usr/bin:/bin"
+export PATH
 
 STATE_DIR=/var/run/tetherrev
 DEVICE_IP=172.20.10.2
@@ -16,16 +18,25 @@ log() {
 
 is_ipv4() {
     case "${1:-}" in
-        ''|0.0.0.0|127.*|169.254.*|*[!0-9.]*) return 1 ;;
-        [0-9]*.[0-9]*.[0-9]*.[0-9]*)
-            printf '%s\n' "$1" | awk -F. 'NF == 4 && $1 >= 1 && $1 <= 254 && $2 <= 255 && $3 <= 255 && $4 <= 255 {ok=1} END {exit !ok}'
-            ;;
-        *) return 1 ;;
+        ''|0.0.0.0|127.*|169.254.*|*[!0-9.]*|.*|*.|*..*|*.*.*.*.*) return 1 ;;
     esac
+    old_ifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS=$old_ifs
+    [ "$#" -eq 4 ] || return 1
+    for octet in "$1" "$2" "$3" "$4"; do
+        [ -n "$octet" ] || return 1
+        [ "$octet" -ge 0 ] 2>/dev/null && [ "$octet" -le 255 ] 2>/dev/null || return 1
+    done
+    [ "$1" -ge 1 ] && [ "$1" -le 254 ]
 }
 
 current_gateway() {
-    route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}'
+    route -n get default 2>/dev/null |
+        sed -n 's/^[ 	]*gateway:[ 	]*\([^ 	]*\).*/\1/p' |
+        head -n 1
 }
 
 current_dns() {
@@ -35,20 +46,10 @@ current_dns() {
 read_packet_option() {
     iface=$1
     option=$2
-    ipconfig getpacket "$iface" 2>/dev/null | awk -v key="$option" '
-        $1 == key {
-            gsub(/[{}(),]/, " ")
-            for (i = 2; i <= NF; i++) {
-                if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
-                    out = out ? out " " $i : $i
-                }
-            }
-            if (out != "") {
-                print out
-                exit
-            }
-        }
-    '
+    ipconfig getpacket "$iface" 2>/dev/null |
+        sed -n "s/^${option}[ 	].*[{( ][ 	]*\\([0-9][0-9., ]*\\).*/\\1/p" |
+        head -n 1 |
+        tr ',{}()' '     '
 }
 
 read_wan_router() {
@@ -233,12 +234,14 @@ pick_iface() {
     esac
     case "$name" in *[!a-z0-9]*) return 1 ;; esac
     info=$(ifconfig "$name" 2>/dev/null) || return 2
-    if ! printf '%s\n' "$info" | awk 'NR == 1 && /<[^>]*UP[^>]*>/ && /<[^>]*RUNNING[^>]*>/ {ok=1} END {exit !ok}'; then
-        return 3
-    fi
+    first_line=$(printf '%s\n' "$info" | head -n 1)
+    case "$first_line" in
+        *'<'*UP*RUNNING*'>'*|*'<'*RUNNING*UP*'>'*) ;;
+        *) return 3 ;;
+    esac
     case "$name" in
         bridge*)
-            members=$(printf '%s\n' "$info" | awk '$1 == "member:" {print $2}')
+            members=$(printf '%s\n' "$info" | sed -n 's/^[ 	]*member:[ 	]*\([^ 	]*\).*/\1/p')
             if [ -n "$members" ]; then
                 case "$members" in
                     *[!a-z0-9]*) return 4 ;;
@@ -253,7 +256,7 @@ pick_iface() {
 
 has_lan_address() {
     ifconfig "$1" 2>/dev/null |
-        awk -v address="$DEVICE_IP" '$1 == "inet" && $2 == address && ($4 == "0xffffff00" || $4 == "255.255.255.0") {found=1} END {exit !found}'
+        grep -E "^[ 	]*inet ${DEVICE_IP} netmask (0xffffff00|255\.255\.255\.0)([ 	]|$)" >/dev/null 2>&1
 }
 
 if [ "${1:-}" = "--restore" ]; then
