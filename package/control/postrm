@@ -1,5 +1,5 @@
 #!/bin/sh
-[ "$1" = "upgrade" ] && exit 0
-rm -rf /var/mobile/Media/TetherRev
+[ "${1:-}" = "upgrade" ] && exit 0
+rmdir /var/run/tetherrev 2>/dev/null || true
 killall -HUP SpringBoard >/dev/null 2>&1 || true
 exit 0

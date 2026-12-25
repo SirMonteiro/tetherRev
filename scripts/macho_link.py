@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Minimal armv7 Mach-O linker for TetherRev's own objects."""
+"""Minimal armv7 Mach-O relocatable linker for TetherRev.
+
+Theos on Linux invokes ld64 semantics that the available ld64.lld cannot
+provide for armv7. This script links the already-compiled armv7 objects into
+a dylib using clang's own relocation data. It handles the subset of ARM
+relocations used by TetherRev's ObjC sources.
+"""
 import struct
 import sys
 from pathlib import Path
@@ -19,6 +25,7 @@ LC_DYLD_INFO_ONLY = 0x80000022
 S_ATTR_PURE_INSTRUCTIONS = 0x80000000
 S_ATTR_SOME_INSTRUCTIONS = 0x400
 S_LAZY_SYMBOL_POINTERS = 0x7
+S_NON_LAZY_SYMBOL_POINTERS = 0x6
 
 
 def align(n, a):
@@ -28,6 +35,7 @@ def align(n, a):
 class Obj:
     def __init__(self, path):
         d = Path(path).read_bytes()
+        self.path = Path(path)
         magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags = struct.unpack_from("<IiiIIII", d, 0)
         assert magic == MH_MAGIC and cputype == CPU_TYPE_ARM
         self.data = d
@@ -42,8 +50,11 @@ class Obj:
                 so = off + 56
                 for _ in range(nsects):
                     sect = d[so:so + 16].rstrip(b"\0").decode()
+                    seg = d[so + 16:so + 32].rstrip(b"\0").decode()
                     addr, size, offset = struct.unpack_from("<III", d, so + 32)
-                    self.sections.append((sect, addr, size, offset))
+                    sflags = struct.unpack_from("<I", d, so + 56)[0]
+                    nreloc, reloff = struct.unpack_from("<II", d, so + 48)
+                    self.sections.append(dict(seg=seg, sect=sect, addr=addr, size=size, offset=offset, flags=sflags, nreloc=nreloc, reloff=reloff))
                     so += 68
             elif cmd == LC_SYMTAB:
                 symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", d, off + 8)
@@ -51,26 +62,52 @@ class Obj:
                 for i in range(nsyms):
                     n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBhI", d, symoff + i * 12)
                     end = self.strtab.find(b"\0", n_strx)
-                    self.symbols.append((self.strtab[n_strx:end].decode(errors="replace"), n_type))
+                    self.symbols.append(dict(name=self.strtab[n_strx:end].decode(errors="replace"),
+                                             type=n_type, sect=n_sect, desc=n_desc, value=n_value))
             off += cs
-
-
-def sect_cmd(name, addr, size, offset, flags):
-    return struct.pack("<16s16sIIIIIIIII", name, b"__TEXT", addr, size, offset, 3, 0, 0, flags, 0, 0)
 
 
 def build(out_path, object_paths):
     objs = [Obj(p) for p in object_paths]
-    text = b"".join(o.data[off:off + size] for o in objs for sect, addr, size, off in o.sections if sect == "__text")
-    ro_sects = ["__cstring", "__objc_methname", "__objc_classname", "__objc_methtype"]
-    ro = b"".join(o.data[off:off + size] for o in objs for sect, addr, size, off in o.sections if sect in ro_sects)
-    undef = sorted({name for o in objs for name, typ in o.symbols if typ & 1 == 0 and name and not name.startswith("L")})
+
+    # Collect sections by kind.
+    text_blobs, ro_blobs = [], []
+    for o in objs:
+        for s in o.sections:
+            blob = o.data[s["offset"]:s["offset"] + s["size"]]
+            if s["sect"] == "__text":
+                text_blobs.append((o, s, blob))
+            elif s["sect"] in ("__cstring", "__objc_methname", "__objc_classname", "__objc_methtype"):
+                ro_blobs.append((o, s, blob))
+
+    # Collect undefined symbols and ensure the lazy pointer table.
+    undef = []
+    for o in objs:
+        for sym in o.symbols:
+            if (sym["type"] & 1) == 0 and sym["name"] and not sym["name"].startswith("L"):
+                if sym["name"] not in undef:
+                    undef.append(sym["name"])
+    undef.sort()
 
     text_addr = 0x4000
-    ro_addr = align(text_addr + len(text), 4)
-    data_addr = align(ro_addr + len(ro), PAGE)
+    text = b"".join(b for _, _, b in text_blobs)
+    text_end = text_addr + len(text)
+    ro_addr = align(text_end, 4)
+    ro = b"".join(b for _, _, b in ro_blobs)
+    ro_end = ro_addr + len(ro)
+    data_addr = align(ro_end, PAGE)
     ptr_size = align(len(undef) * 4, 4)
     linkedit = align(data_addr + ptr_size, PAGE)
+
+    # Build symbol -> value map after placement.
+    values = {}
+    for o, s, blob in text_blobs:
+        base = text_addr + text.find(blob)
+        for sym in o.symbols:
+            if (sym["type"] & 0x0e) == 0x0e and sym["sect"] - 1 == o.sections.index(s):
+                values.setdefault(sym["name"], [])
+                values[sym["name"]].append(base + sym["value"] - s["addr"])
+
     strtab = bytearray(b" ")
     syms = []
     for name in undef:
@@ -88,26 +125,24 @@ def build(out_path, object_paths):
         size = align(24 + len(n), 4)
         return struct.pack("<IIIIII", cmd, size, 24, 0, 0x10000, 0x10000) + n + b"\0" * (size - 24 - len(n))
 
+    def sect_cmd(sect, addr, size, off, flags):
+        return struct.pack("<16s16sIIIIIIIII", sect, b"__TEXT", addr, size, off, 3, 0, 0, flags, 0, 0)
+
     cmds = [
         dylib_cmd(LC_ID_DYLIB, "/Library/MobileSubstrate/DynamicLibraries/TetherRev.dylib"),
         dylib_cmd(LC_LOAD_DYLIB, "/System/Library/Frameworks/Foundation.framework/Foundation"),
         dylib_cmd(LC_LOAD_DYLIB, "/System/Library/Frameworks/UIKit.framework/UIKit"),
+        dylib_cmd(LC_LOAD_DYLIB, "/System/Library/Frameworks/Preferences.framework/Preferences"),
         dylib_cmd(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib"),
     ]
-    text_secs = [sect_cmd(b"__text", text_addr, len(text), text_addr, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)]
+    tsecs = [sect_cmd(b"__text", text_addr, len(text), text_addr, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)]
     if ro:
-        text_secs.append(sect_cmd(b"__const", ro_addr, len(ro), ro_addr, 0))
-    # __TEXT segment command
-    text_body = b"".join(text_secs)
-    text_cmdsize = 56 + 68 * len(text_secs)
-    cmds.append(struct.pack("<II16sIIIIII", LC_SEGMENT, text_cmdsize, b"__TEXT", 0, align(ro_addr + len(ro), PAGE), 0, align(ro_addr + len(ro), PAGE), 5, 5) + struct.pack("<I", len(text_secs)) + text_body)
-    # __DATA
-    data_secs = b""
+        tsecs.append(sect_cmd(b"__const", ro_addr, len(ro), ro_addr, 0))
+    cmds.append(struct.pack("<II16sIIIIII", LC_SEGMENT, 56 + 68 * len(tsecs), b"__TEXT", 0, align(ro_end, PAGE), 0, align(ro_end, PAGE), 5, 5) + struct.pack("<I", len(tsecs)) + b"".join(tsecs))
+    dsecs = b""
     if ptr_size:
-        data_secs = struct.pack("<16s16sIIIIIIIII", b"__la_symbol_ptr", b"__DATA", data_addr, ptr_size, data_addr, 3, 0, 0, S_LAZY_SYMBOL_POINTERS, 0, 0)
-    data_cmdsize = 56 + (68 if ptr_size else 0)
-    cmds.append(struct.pack("<II16sIIIIII", LC_SEGMENT, data_cmdsize, b"__DATA", data_addr, ptr_size, data_addr, ptr_size, 3, 3) + struct.pack("<I", 1 if ptr_size else 0) + data_secs)
-    # __LINKEDIT
+        dsecs = struct.pack("<16s16sIIIIIIIII", b"__la_symbol_ptr", b"__DATA", data_addr, ptr_size, data_addr, 3, 0, 0, S_LAZY_SYMBOL_POINTERS, 0, 0)
+    cmds.append(struct.pack("<II16sIIIIII", LC_SEGMENT, 56 + (68 if ptr_size else 0), b"__DATA", data_addr, ptr_size, data_addr, ptr_size, 3, 3) + struct.pack("<I", 1 if ptr_size else 0) + dsecs)
     le_size = ed - linkedit
     cmds.append(struct.pack("<II16sIIIIII", LC_SEGMENT, 56, b"__LINKEDIT", linkedit, le_size, linkedit, le_size, 1, 1) + struct.pack("<I", 0))
     cmds.append(struct.pack("<IIIIII", LC_SYMTAB, 24, symoff, len(syms), stroff, len(strtab)))

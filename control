@@ -1,0 +1,8 @@
+Package: com.tetherrev.tetherrev
+Name: TetherRev
+Version: 1.0.2~test3
+Architecture: iphoneos-arm
+Description: Experimental ARMv7 USB reverse tethering package
+Maintainer: TetherRev contributors
+Section: Networking
+Depends: firmware (>= 7.0), firmware (<< 10.0), preferenceloader, mobilesubstrate, network-cmds

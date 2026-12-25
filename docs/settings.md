@@ -1,35 +1,22 @@
-# TetherRev Settings controller
+# Settings preferences
 
-The Settings pane uses `/Library/PreferenceLoader/Preferences/TetherRev.plist`
-to show the TetherRev row. On iOS 7-9 a PreferenceLoader plist can appear but
-not be editable unless a controller exists, so `TetherRevUI.dylib` is injected
-into Preferences via MobileSubstrate and provides `TetherRevController`.
+Open **Settings → TetherRev** after installing the Theos package and
+respringing. The pane writes to `net.tetherrev.tetherrev` and posts
+`net.tetherrev.preferences` after a change.
 
-## How it is loaded
+| Setting | Key | Default |
+| --- | --- | --- |
+| Enable TetherRev | `Enabled` | Off |
+| Reverse WAN | `WAN` | Off on a fresh install |
+| Show Blue Bar | `ShowBlueBar` | On |
+| Use host proxy | `Proxy` | Off |
+| USB interface | `Interface` | `auto` |
 
-`TetherRev.plist` has `detail = TetherRevController`. PreferenceLoader resolves
-that class from the injected dylib and instantiates it. The controller writes
-the preference domain `net.tetherrev.tetherrev` and posts
-`net.tetherrev.preferences` after every change.
+Existing preferences retain their saved values. **Show Blue Bar** lets iOS
+display its native Personal Hotspot bar. Off hides the hotspot assertion
+while TetherRev is enabled. The bar depends on iOS seeing an active client.
 
-## Keys
-
-| Key | Type | Default |
-|---|---|---|
-| `Enabled` | bool | false |
-| `WAN` | bool | true |
-| `Interface` | string | auto |
-| `Proxy` | bool | false |
-| `ImageConvert` | bool | false |
-| `CertHandling` | bool | false |
-
-## Hotspot state
-
-The separate `TetherRev.dylib` listens for `net.tetherrev.preferences` in
-SpringBoard and Preferences and calls Netrb global state `0x3ff`/`0x3fe`,
-matching TetherMe. That is what removes the host-side `NO-CARRIER` state. The
-LAN address work is left to `tetherrevd`.
-
-## CLI
-
-`tetherrevctl` writes the same keys, so the Settings pane and CLI stay in sync.
+**Use host proxy** stores the preference. Automatic system proxy setup is
+tracked in the [networking plan](networking-plan.md). For the current
+explicit proxy, configure a proxy-aware client with the host address from
+the [use-case guide](use-cases.md).

@@ -1,26 +1,16 @@
-# TetherRev implementation state
+# TetherRev test3 status
 
-## Done
+| Check | Result |
+| --- | --- |
+| Test2 Settings and USB carrier | The iPad owner confirmed that Settings opened and Personal Hotspot exposed `bridge100` with `10.43.0.2`. |
+| ARMv7 build and archive | `~/theos` built the test3 tweak, preference bundle, and DHCP executable. The package verifier checks architecture, signatures, and Settings coordinates. |
+| DHCP protocol | Local C fixtures cover address offer, selection, ACK and NAK, renew, INFORM, release, decline, and rejected packets. |
+| Device daemon | A local fixture exercises enable, disable, re-enable, and waiting on a mixed bridge. LAN mode leaves the route and resolver alone. |
+| Host helper | Go race tests cover loopback DNS, interface selection, static-address ownership, and injected failures in NAT setup. |
+| iPad DHCP and blue bar | Live test3 verification pending. Confirm the bridge has one wired member, UDP/67 is available, and CachyOS can acquire its lease. |
+| Reverse WAN and QUIC | Live testing pending with iPad Wi-Fi off, through both NetworkManager shared mode and the host helper. |
+| System proxy parity | The explicit host HTTP proxy exists. iOS system configuration and full compatibility work are in the [networking plan](networking-plan.md). |
 
-- `tetherRev/go.mod`, `cmd/tetherrev`, `internal/{hostnet,dhcpsrv,dnssrv,proxy}`.
-- Host builds and `go test ./...` passes.
-- Local Cydia package builds with `scripts/package_deb.sh`.
-- `dist/com.tetherrev.tetherrev_1.0.0_iphoneos-arm.deb` produced and
-  structure-verified (`ar t`, control, data tar).
-- Device package is shell + plist only:
-  - `/usr/bin/tetherrevd` with route/DNS backup and restore.
-  - `/usr/bin/tetherrevctl`.
-  - PreferenceLoader `TetherRev.plist`.
-  - LaunchDaemon `com.tetherrev.tetherrevd.plist`.
-- GitHub Actions `.github/workflows/build.yml` builds host binaries and the
-  `.deb`, and publishes both on `v*` tags.
-
-## Not done / next
-
-- Live install on the iPad 2 and host smoke test with the actual NCM interface.
-- Optional proxy pipeline is scaffolded (HTTP/CONNECT) but does not yet include
-  image conversion, rewriting, or adblock transforms from TetherBack.
-- Certificate handling is a toggle placeholder; no CA generation/install yet.
-- Device DHCP is host-side only; the static fallback in `tetherrevd` is
-  `ifconfig + route`, not a DHCP server.
-- No GitHub repo is pushed yet.
+Start with the [use-case guide](use-cases.md). A DHCP packet capture and
+iPad system log identify whether a failed lease comes from the bridge,
+the UDP bind, or an unexpected DHCP reply.

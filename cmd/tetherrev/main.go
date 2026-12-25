@@ -1,21 +1,17 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
+	"strconv"
 	"syscall"
 	"time"
 
-	"github.com/gabriel/tetherrev/internal/dhcpsrv"
 	"github.com/gabriel/tetherrev/internal/dnssrv"
 	"github.com/gabriel/tetherrev/internal/hostnet"
 	"github.com/gabriel/tetherrev/internal/proxy"
@@ -25,6 +21,7 @@ const (
 	hostIP   = "10.43.0.1"
 	deviceIP = "10.43.0.2"
 	prefix   = 24
+	stateDir = "/run/tetherrev"
 )
 
 type config struct {
@@ -44,14 +41,14 @@ type state struct {
 	WAN      bool           `json:"wan"`
 	AddedIP  bool           `json:"added_ip"`
 	PrevFwd  string         `json:"prev_forward,omitempty"`
-	Rules    []hostnet.Rule `json:"-"`
+	Rules    []hostnet.Rule `json:"rules,omitempty"`
 }
 
 func main() {
 	cfg := config{
 		WAN:       true,
 		MaxImage:  0,
-		StateFile: filepath.Join(os.TempDir(), "tetherrev-state.json"),
+		StateFile: filepath.Join(stateDir, "host.json"),
 	}
 	var showStatus, cleanup bool
 	args := os.Args[1:]
@@ -59,9 +56,11 @@ func main() {
 		switch args[i] {
 		case "--iface":
 			i++
-			if i < len(args) {
-				cfg.Iface = args[i]
+			if i == len(args) || args[i] == "" || args[i][0] == '-' {
+				fmt.Fprintln(os.Stderr, "--iface requires an interface name")
+				os.Exit(2)
 			}
+			cfg.Iface = args[i]
 		case "--no-wan":
 			cfg.WAN = false
 		case "--wan":
@@ -74,7 +73,16 @@ func main() {
 			cfg.Adblock = true
 		case "--max-image":
 			i++
-			fmt.Sscanf(args[i], "%d", &cfg.MaxImage)
+			if i == len(args) {
+				fmt.Fprintln(os.Stderr, "--max-image requires a nonnegative integer")
+				os.Exit(2)
+			}
+			var err error
+			cfg.MaxImage, err = strconv.Atoi(args[i])
+			if err != nil || cfg.MaxImage < 0 {
+				fmt.Fprintln(os.Stderr, "--max-image requires a nonnegative integer")
+				os.Exit(2)
+			}
 		case "--status":
 			showStatus = true
 		case "--cleanup":
@@ -88,15 +96,18 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	if cleanup {
-		if err := cleanupFromState(cfg.StateFile); err != nil {
+	if showStatus {
+		if err := printStatus(cfg.StateFile); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
 	}
-	if showStatus {
-		printStatus(cfg.StateFile)
+	if cleanup {
+		if err := cleanupFromState(cfg.StateFile); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		return
 	}
 	if err := run(cfg); err != nil {
@@ -109,96 +120,99 @@ func usage() {
 	fmt.Println(`tetherrev - USB NCM LAN for legacy iOS
 
 Usage:
-  tetherrev [--iface IFACE] [--no-wan] [--proxy] [--rewrite] [--adblock]
+  tetherrev [--iface IFACE] [--wan|--no-wan] [--proxy] [--rewrite] [--adblock] [--max-image PX]
   tetherrev --status
   tetherrev --cleanup
 
 Defaults:
   host address 10.43.0.1/24, device 10.43.0.2/24
-  DHCP + DNS on 10.43.0.1
-  WAN NAT enabled through the host's default route
+  The iPad assigns the host address by DHCP. The helper reuses it or adds it if missing.
+  WAN mode runs DNS on 10.43.0.1:53 and forwards IPv4 through the host's upstream.
 
 The optional --proxy feature is an HTTP proxy at 10.43.0.1:8080 for image
 conversion / rewriting / ad blocking. It is not required for normal TCP,
 UDP, or QUIC traffic.`)
 }
 
-func run(cfg config) error {
+func run(cfg config) (runErr error) {
+	lock, err := lockState(cfg.StateFile)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if _, err := os.Stat(cfg.StateFile); err == nil {
+		return errors.New("saved forwarding state exists; run tetherrev --cleanup before starting again")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
 	iface, err := hostnet.FindInterface(cfg.Iface)
 	if err != nil {
 		return err
 	}
-	cfg.Iface = iface
+	st := state{Iface: iface, Started: time.Now(), WAN: cfg.WAN}
+	if cfg.WAN {
+		st.Upstream, err = hostnet.UpstreamInterface()
+		if err != nil {
+			return err
+		}
+		if st.Upstream == iface {
+			return fmt.Errorf("the host's upstream route uses %s, the iPad interface", iface)
+		}
+	}
 
-	added, err := hostnet.Configure(hostnet.Config{
-		Iface:    iface,
-		HostIP:   hostIP,
-		DeviceIP: deviceIP,
-		Prefix:   prefix,
+	st.AddedIP, err = hostnet.Configure(hostnet.Config{
+		Iface:  iface,
+		HostIP: hostIP,
+		Prefix: prefix,
 	})
 	if err != nil {
 		return err
 	}
-	st := state{Iface: iface, Started: time.Now(), WAN: cfg.WAN, AddedIP: added}
-
-	upstream, err := hostnet.UpstreamInterface()
-	if err == nil {
-		st.Upstream = upstream
+	defer func() {
+		if err := cleanupState(st, cfg.StateFile); err != nil {
+			runErr = errors.Join(runErr, err, saveState(cfg.StateFile, st))
+		}
+	}()
+	if err := saveState(cfg.StateFile, st); err != nil {
+		return err
 	}
-	if cfg.WAN && upstream != "" {
-		rules, prev, err := hostnet.EnableNAT(iface, upstream, hostIP+"/24")
+
+	serviceErr := make(chan error, 1)
+	if cfg.WAN {
+		dns, err := dnssrv.New(hostIP, nil)
 		if err != nil {
-			hostnet.Remove(iface, hostIP, prefix)
+			return fmt.Errorf("dns: %w", err)
+		}
+		defer dns.Close()
+		st.Rules, st.PrevFwd, err = hostnet.EnableNAT(iface, st.Upstream, deviceIP+"/32")
+		if err != nil {
 			return err
 		}
-		st.Rules = rules
-		st.PrevFwd = prev
+		if err := saveState(cfg.StateFile, st); err != nil {
+			return err
+		}
+		go func() { serviceErr <- dns.Serve() }()
 	}
-	_ = saveState(cfg.StateFile, st)
 
-	fmt.Printf("TetherRev: %s is %s/24, device should use %s/24\n", iface, hostIP, deviceIP)
-	fmt.Printf("DHCP: 10.43.0.1:67  DNS: 10.43.0.1:53  Router: %s\n", hostIP)
-	if st.Upstream != "" && cfg.WAN {
-		fmt.Printf("WAN: NAT via %s\n", st.Upstream)
-	} else if !cfg.WAN {
+	fmt.Printf("TetherRev: %s is %s/24, iPad is %s/24\n", iface, hostIP, deviceIP)
+	if cfg.WAN {
+		fmt.Printf("WAN: NAT via %s, DNS on %s:53\n", st.Upstream, hostIP)
+	} else {
 		fmt.Println("WAN: disabled (LAN-only mode)")
 	}
 
-	dhcp, err := dhcpsrv.New(net.IPv4zero, net.ParseIP(hostIP), net.ParseIP(deviceIP),
-		net.IP(net.CIDRMask(prefix, 32)), net.ParseIP(hostIP), []net.IP{net.ParseIP(hostIP)})
-	if err != nil {
-		cleanupState(st, iface, cfg.StateFile)
-		return err
-	}
-	defer dhcp.Close()
-	go func() {
-		if err := dhcp.Serve(); err != nil {
-			fmt.Println("dhcp stopped:", err)
-		}
-	}()
-
-	dns, err := dnssrv.New(hostIP, nil)
-	if err != nil {
-		cleanupState(st, iface, cfg.StateFile)
-		return fmt.Errorf("dns: %w", err)
-	}
-	defer dns.Close()
-	go func() {
-		if err := dns.Serve(); err != nil {
-			fmt.Println("dns stopped:", err)
-		}
-	}()
-
-	var px *proxy.Server
-	if cfg.Proxy || cfg.Rewrite || cfg.Adblock {
-		px = proxy.New(proxy.Options{
+	if cfg.Proxy || cfg.Rewrite || cfg.Adblock || cfg.MaxImage > 0 {
+		px := proxy.New(proxy.Options{
 			Addr:     hostIP + ":8080",
 			Rewrite:  cfg.Rewrite,
 			Adblock:  cfg.Adblock,
 			MaxImage: cfg.MaxImage,
 		})
 		if err := px.Start(); err != nil {
-			cleanupState(st, iface, cfg.StateFile)
 			return err
 		}
 		defer px.Close()
@@ -218,21 +232,27 @@ func run(cfg config) error {
 	go statusSrv.ListenAndServe()
 	defer statusSrv.Close()
 
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
-	fmt.Println("\nTetherRev: cleaning up")
-	cleanupState(st, iface, cfg.StateFile)
-	_ = os.Remove(cfg.StateFile)
-	return nil
+	select {
+	case <-signals:
+		fmt.Println("\nTetherRev: cleaning up")
+		return nil
+	case err := <-serviceErr:
+		return fmt.Errorf("DNS listener stopped: %w", err)
+	}
 }
 
-func cleanupState(st state, iface, stateFile string) {
-	hostnet.DisableNAT(st.Rules, st.PrevFwd)
+func cleanupState(st state, stateFile string) error {
+	err := hostnet.DisableNAT(st.Rules, st.PrevFwd)
 	if st.AddedIP {
-		hostnet.Remove(iface, hostIP, prefix)
+		err = errors.Join(err, hostnet.Remove(st.Iface, hostIP, prefix))
 	}
-	_ = stateFile
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(stateFile); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func saveState(path string, st state) error {
@@ -240,25 +260,42 @@ func saveState(path string, st state) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0600)
+	f, err := os.CreateTemp(filepath.Dir(path), "host-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
-func printStatus(path string) {
+func printStatus(path string) error {
 	b, err := os.ReadFile(path)
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		fmt.Println("no active tetherrev state")
-		return
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	var st state
 	if err := json.Unmarshal(b, &st); err != nil {
-		fmt.Println("unreadable state:", err)
-		return
+		return fmt.Errorf("unreadable state: %w", err)
 	}
 	fmt.Printf("iface=%s host=%s/24 device=%s/24 wan=%v upstream=%s since=%s\n",
 		st.Iface, hostIP, deviceIP, st.WAN, st.Upstream, st.Started.Format(time.RFC3339))
+	return nil
 }
 
 func cleanupFromState(path string) error {
+	lock, err := lockState(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -267,12 +304,28 @@ func cleanupFromState(path string) error {
 	if err := json.Unmarshal(b, &st); err != nil {
 		return err
 	}
-	cleanupState(st, st.Iface, path)
-	return nil
+	return cleanupState(st, path)
 }
 
-// keep context linked for future supervised mode
-var _ = context.Background
-var _ = errors.New
-var _ = io.Discard
-var _ = strings.TrimSpace
+func lockState(stateFile string) (*os.File, error) {
+	dir := filepath.Dir(stateFile)
+	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 || int(info.Sys().(*syscall.Stat_t).Uid) != os.Geteuid() {
+		return nil, fmt.Errorf("%s must be a private directory owned by the current user", dir)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another tetherrev instance may be active: %w", err)
+	}
+	return f, nil
+}

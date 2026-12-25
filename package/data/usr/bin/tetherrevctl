@@ -1,27 +1,35 @@
 #!/bin/sh
-# tetherrevctl - tiny CLI for the TetherRev preference domain.
 set -u
-DOMAIN="net.tetherrev.tetherrev"
+DOMAIN=net.tetherrev.tetherrev
 case "${1:-}" in
-    on)  defaults write "$DOMAIN" Enabled -bool true ;;
-    off) defaults write "$DOMAIN" Enabled -bool false ;;
-    wan-on)  defaults write "$DOMAIN" WAN -bool true ;;
-    wan-off) defaults write "$DOMAIN" WAN -bool false ;;
+    on) key=Enabled; type=-bool; value=true ;;
+    off) key=Enabled; type=-bool; value=false ;;
+    wan-on) key=WAN; type=-bool; value=true ;;
+    wan-off) key=WAN; type=-bool; value=false ;;
     iface)
-        [ $# -ge 2 ] || { echo "usage: tetherrevctl iface en2|auto" >&2; exit 2; }
-        defaults write "$DOMAIN" Interface -string "$2"
+        case "${2:-}" in
+            ''|*[!a-z0-9]*) echo "usage: tetherrevctl iface bridge100|en2|auto" >&2; exit 2 ;;
+        esac
+        key=Interface; type=-string; value=$2
         ;;
     status)
-        echo "Enabled: $(defaults read "$DOMAIN" Enabled 2>/dev/null || echo 0)"
-        echo "WAN:     $(defaults read "$DOMAIN" WAN 2>/dev/null || echo 1)"
-        echo "Iface:   $(defaults read "$DOMAIN" Interface 2>/dev/null || echo auto)"
-        echo "--- interfaces ---"
+        read -r enabled wan interface <<EOF_PREFS
+$(/usr/bin/tetherrevdhcp --preferences)
+EOF_PREFS
+        printf 'Enabled: %s\nWAN:     %s\nIface:   %s\n' "$enabled" "$wan" "$interface"
         ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' || true
-        echo "--- default route ---"
         route -n get default 2>/dev/null || true
+        exit 0
         ;;
     *)
         echo "usage: tetherrevctl {on|off|wan-on|wan-off|iface <name>|status}" >&2
         exit 2
         ;;
 esac
+
+if [ "$(id -u)" = 0 ]; then
+    su mobile -c "defaults write $DOMAIN $key $type $value" || exit 1
+else
+    defaults write "$DOMAIN" "$key" "$type" "$value" || exit 1
+fi
+notifyutil -p net.tetherrev.preferences

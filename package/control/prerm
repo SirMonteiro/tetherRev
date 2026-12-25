@@ -1,8 +1,7 @@
 #!/bin/sh
 [ "$1" = "upgrade" ] && exit 0
-/usr/bin/tetherrevd --restore >/dev/null 2>&1 || true
 if command -v launchctl >/dev/null 2>&1; then
   launchctl unload -w /Library/LaunchDaemons/com.tetherrev.tetherrevd.plist >/dev/null 2>&1 || true
 fi
-killall tetherrevd >/dev/null 2>&1 || true
+/usr/bin/tetherrevd --restore >/dev/null 2>&1 || true
 exit 0

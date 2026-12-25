@@ -1,196 +1,220 @@
 #!/bin/sh
-# tetherrevd - bring the iOS USB NCM interface into a normal IPv4 LAN.
-# Polls the PreferenceLoader switches in net.tetherrev.tetherrev and keeps the
-# device-side interface, DNS, and default route in sync with the host at
-# 10.43.0.1. No proxy, usbmux, or userspace tunnel is used for the LAN path.
-
 set -u
+umask 077
 
-STATE_DIR="/var/mobile/Media/TetherRev"
-STATE_FILE="$STATE_DIR/state"
-LOG="$STATE_DIR/tetherrevd.log"
-HOST_IP="10.43.0.1"
-DEVICE_IP="10.43.0.2"
-PREFIX="24"
-DOMAIN="net.tetherrev.tetherrev"
+STATE_DIR=/var/run/tetherrev
+HOST_IP=10.43.0.1
+DEVICE_IP=10.43.0.2
+DHCP=/usr/bin/tetherrevdhcp
+DNS_BACKUP=State:/Network/Service/com.tetherrev.USB/PreviousDNS
+DHCP_PID=
 
-mkdir -p "$STATE_DIR" 2>/dev/null || true
-chown mobile:mobile "$STATE_DIR" 2>/dev/null || true
-chmod 0755 "$STATE_DIR" 2>/dev/null || true
+mkdir -p "$STATE_DIR" || exit 1
 
 log() {
-    ts=$(date +%s 2>/dev/null || echo 0)
-    printf '%s %s\n' "$ts" "$*" >>"$LOG" 2>/dev/null || true
+    logger -t tetherrevd "$*" 2>/dev/null || printf '%s\n' "$*" >&2
 }
 
-read_bool() {
-    key="$1"
-    def="$2"
-    v=$(defaults read "$DOMAIN" "$key" 2>/dev/null || true)
-    case "$v" in
-        1|true|YES|yes) echo 1 ;;
-        0|false|NO|no)  echo 0 ;;
-        *) echo "$def" ;;
+current_gateway() {
+    route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}'
+}
+
+current_dns() {
+    printf 'show State:/Network/Global/DNS\n' | scutil 2>/dev/null
+}
+
+restore_wan() {
+    [ -f "$STATE_DIR/route" ] || return 0
+    if [ "$(current_gateway)" = "$HOST_IP" ]; then
+        old_gateway=$(cat "$STATE_DIR/route")
+        if [ -n "$old_gateway" ]; then
+            route change default "$old_gateway" >/dev/null 2>&1 ||
+                log "could not restore default route via $old_gateway"
+        else
+            route delete default "$HOST_IP" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ -f "$STATE_DIR/dns" ]; then
+        if [ "$(current_dns)" = "$(cat "$STATE_DIR/dns")" ]; then
+            if [ -f "$STATE_DIR/had-dns" ]; then
+                printf 'get %s\nset State:/Network/Global/DNS\n' "$DNS_BACKUP" | scutil >/dev/null 2>&1
+            else
+                printf 'remove State:/Network/Global/DNS\n' | scutil >/dev/null 2>&1
+            fi
+        fi
+        printf 'remove %s\n' "$DNS_BACKUP" | scutil >/dev/null 2>&1 || true
+    fi
+    rm -f "$STATE_DIR/route" "$STATE_DIR/dns" "$STATE_DIR/had-dns"
+}
+
+publish_wan_dns() {
+    previous_dns=$(current_dns)
+    if [ -f "$STATE_DIR/dns" ] && [ "$previous_dns" = "$(cat "$STATE_DIR/dns")" ]; then
+        return 0
+    fi
+    case "$previous_dns" in
+        *'<dictionary>'*)
+            printf 'get State:/Network/Global/DNS\nset %s\n' "$DNS_BACKUP" | scutil >/dev/null 2>&1
+            backup=$(printf 'show %s\n' "$DNS_BACKUP" | scutil 2>/dev/null)
+            [ "$backup" = "$previous_dns" ] || return 1
+            : >"$STATE_DIR/had-dns"
+            ;;
+        *) rm -f "$STATE_DIR/had-dns" ;;
+    esac
+    printf 'd.init\nd.add ServerAddresses * %s\nset State:/Network/Global/DNS\n' "$HOST_IP" |
+        scutil >/dev/null 2>&1
+    applied_dns=$(current_dns)
+    case "$applied_dns" in
+        *"$HOST_IP"*) printf '%s\n' "$applied_dns" >"$STATE_DIR/dns" ;;
+        *) return 1 ;;
     esac
 }
 
-read_str() {
-    key="$1"
-    def="$2"
-    v=$(defaults read "$DOMAIN" "$key" 2>/dev/null || true)
-    [ -n "$v" ] && echo "$v" || echo "$def"
+apply_wan() {
+    if [ -f "$STATE_DIR/route" ] && [ "$(current_gateway)" = "$HOST_IP" ]; then
+        publish_wan_dns && return 0
+        restore_wan
+        return 1
+    fi
+    restore_wan
+    old_gateway=$(current_gateway)
+    [ "$old_gateway" = "$HOST_IP" ] && return 0
+    command -v scutil >/dev/null 2>&1 || return 1
+    printf '%s\n' "$old_gateway" >"$STATE_DIR/route" || return 1
+    if [ -n "$old_gateway" ]; then
+        route change default "$HOST_IP" >/dev/null 2>&1
+    else
+        route add default "$HOST_IP" >/dev/null 2>&1
+    fi
+    if [ "$?" -ne 0 ] || [ "$(current_gateway)" != "$HOST_IP" ]; then
+        restore_wan
+        return 1
+    fi
+
+    if ! publish_wan_dns; then
+        restore_wan
+        return 1
+    fi
+    log "reverse WAN uses $HOST_IP"
+}
+
+drop_alias() {
+    [ -f "$STATE_DIR/alias" ] || return 0
+    old_interface=$(cat "$STATE_DIR/alias")
+    ifconfig "$old_interface" inet "$DEVICE_IP" -alias >/dev/null 2>&1 || true
+    rm -f "$STATE_DIR/alias"
+}
+
+stop_dhcp() {
+    if [ -n "$DHCP_PID" ]; then
+        kill "$DHCP_PID" 2>/dev/null || true
+        wait "$DHCP_PID" 2>/dev/null || true
+        DHCP_PID=
+    fi
+}
+
+reset_link() {
+    stop_dhcp
+    restore_wan
+    drop_alias
 }
 
 pick_iface() {
-    want=$(read_str Interface auto)
-    case "$want" in
-        auto|Auto|"") ;;
-        *) echo "$want"; return ;;
+    name=$1
+    case "$name" in
+        auto|Auto|'') name=bridge100 ;;
     esac
-    for i in en2 en3 en1 en4 en5 en4; do
-        if ifconfig "$i" >/dev/null 2>&1; then
-            echo "$i"
-            return
-        fi
-    done
-    # Last resort: the first en* that is not the Wi-Fi interface.
-    for i in en0 en1 en2 en3; do
-        if ifconfig "$i" >/dev/null 2>&1; then
-            echo "$i"
-            return
-        fi
-    done
-    echo ""
+    case "$name" in
+        bridge[0-9]*|en[1-9]*) ;;
+        *) return 1 ;;
+    esac
+    case "$name" in *[!a-z0-9]*) return 1 ;; esac
+    info=$(ifconfig "$name" 2>/dev/null) || return 2
+    case "$name" in
+        bridge*)
+            members=$(printf '%s\n' "$info" | awk '$1 == "member:" {print $2}')
+            case "$members" in
+                *[!a-z0-9]*|'') return 3 ;;
+                en[1-9]*) ;;
+                *) return 3 ;;
+            esac
+            ;;
+    esac
+    printf '%s\n' "$name"
 }
 
-host_reachable() {
-    ping -c 1 -W 1 "$HOST_IP" >/dev/null 2>&1
+has_lan_address() {
+    ifconfig "$1" 2>/dev/null |
+        awk -v address="$DEVICE_IP" '$1 == "inet" && $2 == address && ($4 == "0xffffff00" || $4 == "255.255.255.0") {found=1} END {exit !found}'
 }
 
-save_old_default() {
-    [ -f "$STATE_FILE" ] && return 0
-    old_gw=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}' | head -n1)
-    old_if=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}' | head -n1)
-    printf 'oldgw=%s\noldif=%s\n' "$old_gw" "$old_if" >"$STATE_DIR/route.bak"
-}
-
-backup_dns() {
-    if [ ! -f "$STATE_DIR/resolv.bak" ] && [ -f /etc/resolv.conf ]; then
-        cp /etc/resolv.conf "$STATE_DIR/resolv.bak" 2>/dev/null || true
-    fi
-}
-
-set_dns() {
-    backup_dns
-    printf 'nameserver %s\n' "$HOST_IP" >/etc/resolv.conf 2>/dev/null || true
-    if command -v scutil >/dev/null 2>&1; then
-        scutil >/dev/null 2>&1 <<EOF || true
-d.init
-d.add ServerAddresses * $HOST_IP
-set State:/Network/Global/DNS
-EOF
-    fi
-    killall -HUP mDNSResponder >/dev/null 2>&1 || true
-}
-
-restore_dns() {
-    if [ -f "$STATE_DIR/resolv.bak" ]; then
-        cp "$STATE_DIR/resolv.bak" /etc/resolv.conf 2>/dev/null || true
-        rm -f "$STATE_DIR/resolv.bak"
-    fi
-    if command -v scutil >/dev/null 2>&1; then
-        scutil >/dev/null 2>&1 <<'EOF' || true
-remove State:/Network/Global/DNS
-EOF
-    fi
-    killall -HUP mDNSResponder >/dev/null 2>&1 || true
-}
-
-restore_default_route() {
-    [ -f "$STATE_DIR/route.bak" ] || return 0
-    old_gw=$(awk -F= '/^oldgw=/{print $2}' "$STATE_DIR/route.bak" 2>/dev/null)
-    old_if=$(awk -F= '/^oldif=/{print $2}' "$STATE_DIR/route.bak" 2>/dev/null)
-    route delete default >/dev/null 2>&1 || true
-    if [ -n "${old_gw:-}" ]; then
-        route add default "$old_gw" >/dev/null 2>&1 || \
-        route add default "$old_gw" -ifscope "${old_if:-en0}" >/dev/null 2>&1 || true
-    fi
-    rm -f "$STATE_DIR/route.bak"
-}
-
-disable_all() {
-    log "disable: restoring route/DNS"
-    restore_default_route
-    restore_dns
-    rm -f "$STATE_FILE"
-}
-
-configure_iface() {
-    iface="$1"
-    wan="$2"
-    host_up="$3"
-
-    ifconfig "$iface" "$DEVICE_IP" netmask 255.255.255.0 up >/dev/null 2>&1 || {
-        log "ifconfig $iface failed"
-        return 1
-    }
-
-    if [ "$wan" = "1" ] && [ "$host_up" = "1" ]; then
-        save_old_default
-        route change default "$HOST_IP" >/dev/null 2>&1 || \
-        route add default "$HOST_IP" >/dev/null 2>&1 || \
-        route add default "$HOST_IP" -ifscope "$iface" >/dev/null 2>&1 || true
-    elif [ "$wan" = "0" ]; then
-        # LAN-only: remove the default route so nothing leaks upstream.
-        route delete default >/dev/null 2>&1 || true
-    fi
-
-    set_dns
-    printf 'iface=%s\nwan=%s\nhost=%s\ndevice=%s\n' "$iface" "$wan" "$HOST_IP" "$DEVICE_IP" >"$STATE_FILE"
-    log "configured iface=$iface wan=$wan host_up=$host_up"
-}
-
-status_line() {
-    iface=$(awk -F= '/^iface=/{print $2}' "$STATE_FILE" 2>/dev/null)
-    wan=$(awk -F= '/^wan=/{print $2}' "$STATE_FILE" 2>/dev/null)
-    echo "TetherRev: iface=${iface:-none} wan=${wan:-?} host=$HOST_IP device=$DEVICE_IP"
-}
-
-if [ "${1:-}" = "--restore" ] || [ "${1:-}" = "--disable" ]; then
-    disable_all
-    status_line
+if [ "${1:-}" = "--restore" ]; then
+    restore_wan
+    drop_alias
     exit 0
 fi
 
-trap 'disable_all; exit 0' INT TERM
-
-log "tetherrevd starting"
-last_iface=""
-last_wan=""
-last_host=""
+trap 'reset_link; exit 0' INT TERM
+active=
+last_dhcp_start=0
+last_problem=0
 while :; do
-    enabled=$(read_bool Enabled 0)
-    if [ "$enabled" != "1" ]; then
-        if [ -f "$STATE_FILE" ]; then
-            disable_all
+    candidate=
+    problem=0
+    read -r enabled wan requested_iface <<EOF_PREFS
+$("$DHCP" --preferences)
+EOF_PREFS
+    if [ "$enabled" = 1 ]; then
+        candidate=$(pick_iface "$requested_iface") || problem=$?
+    fi
+    if [ "$problem" != "$last_problem" ]; then
+        case "$problem" in
+            1) log "USB interface selection is invalid: $requested_iface" ;;
+            2) log "waiting for the USB interface: $requested_iface" ;;
+            3) log "waiting for a bridge with one wired member: $requested_iface" ;;
+        esac
+        last_problem=$problem
+    fi
+
+    if [ "$candidate" != "$active" ]; then
+        reset_link
+        active=$candidate
+        last_dhcp_start=0
+    fi
+
+    if [ -n "$active" ]; then
+        if ! has_lan_address "$active"; then
+            stop_dhcp
+            restore_wan
+            if ifconfig "$active" inet "$DEVICE_IP" netmask 255.255.255.0 alias; then
+                printf '%s\n' "$active" >"$STATE_DIR/alias"
+                log "$active has $DEVICE_IP/24"
+            fi
         fi
-        last_iface=""; last_wan=""; last_host=""
-        sleep 2
-        continue
-    fi
-
-    iface=$(pick_iface)
-    if [ -z "$iface" ]; then
-        log "no en* interface found"
-        sleep 3
-        continue
-    fi
-    wan=$(read_bool WAN 1)
-    if host_reachable; then host_up=1; else host_up=0; fi
-
-    if [ "$iface" != "$last_iface" ] || [ "$wan" != "$last_wan" ] || [ "$host_up" != "$last_host" ]; then
-        configure_iface "$iface" "$wan" "$host_up"
-        last_iface="$iface"; last_wan="$wan"; last_host="$host_up"
+        if has_lan_address "$active"; then
+            now=$(date +%s)
+            if { [ -z "$DHCP_PID" ] || ! kill -0 "$DHCP_PID" 2>/dev/null; } &&
+                [ "$((now - last_dhcp_start))" -ge 10 ]; then
+                if [ -n "$DHCP_PID" ]; then
+                    wait "$DHCP_PID" 2>/dev/null || true
+                fi
+                last_dhcp_start=$now
+                "$DHCP" "$active" &
+                DHCP_PID=$!
+            fi
+            case "$wan" in
+                1)
+                    if ping -c 1 -W 1000 "$HOST_IP" >/dev/null 2>&1; then
+                        apply_wan || log "reverse WAN could not take the default route"
+                    else
+                        restore_wan
+                    fi
+                    ;;
+                *) restore_wan ;;
+            esac
+        fi
+    elif [ -f "$STATE_DIR/alias" ] || [ -f "$STATE_DIR/route" ]; then
+        reset_link
     fi
     sleep 2
 done

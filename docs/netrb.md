@@ -1,22 +1,15 @@
-# TetherRev Netrb hotspot path
+# Native hotspot and the blue bar
 
-TetherMe's ARMv7 evidence shows the hotspot control comes from Apple Netrb:
+TetherRev resolves the Apple Netrb client API at runtime and requests
+global service state `0x3ff` for on and `0x3fe` for off. The iPad
+owner confirmed that enabling test2 starts Personal Hotspot and exposes
+`bridge100`. The Netrb request brings up the transport. The
+[tetherrevd job](device.md) configures IPv4 and DHCP.
 
-- `_NETRBClientCreate`
-- `_NETRBClientGetGlobalServiceState`
-- `_NETRBClientSetGlobalServiceState` with `0x3ff` enable / `0x3fe` disable
-- `_WiFiManagerClientSetMISDiscoveryState`
-
-`TetherRev.dylib` repeats that sequence. It resolves the symbols with `dlsym`
-from `Netrb.framework` and `MobileWiFi.framework`, which keeps the dylib free
-of private headers and lets it build without an iPhoneOS SDK.
-
-The host USB interface leaves `NO-CARRIER` only after this call succeeds. If
-the dylib is not installed, `tetherrevhotspot` sends the same request through
-the notification path, and `tetherrevd` still handles addresses and routing.
-
-## Scope
-
-TetherRev does not patch `misd`, PacketFilter, CoreTelephony, or carrier
-entitlements. It only asks the device to start the native hotspot, then treats
-the USB interface as a normal LAN.
+The test3 tweak guards its SpringBoard hook on the presence of
+`SBStatusBarStateAggregator` and its tethering selectors. With TetherRev
+enabled and **Show Blue Bar** off, it removes the native hotspot style
+assertion after the tethering-state update. After the setting changes,
+SpringBoard refreshes its normal tethering state. The hook does not change
+the connected-client count or the Netrb state.
+[iOS 9.3.3 runtime header](https://github.com/coolstar/iOS-9.3-SpringBoard-Headers/blob/ddd4874354bd35145cf2b800e1dfafffeb99622b/SBStatusBarStateAggregator.h#L43-L81).

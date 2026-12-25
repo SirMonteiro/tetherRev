@@ -1,0 +1,21 @@
+# Wrapper toolchain for Theos on this host.
+# Theos expects $THEOS/toolchain/linux/iphone/bin/{clang,...}. The system
+# clang already emits Mach-O for -target armv7-apple-ios, so this wrapper just
+# forwards to it and uses the Theos SDK when one is supplied.
+
+set -e
+REAL="${TETHERREV_REAL_CLANG:-/usr/bin/clang}"
+
+args=()
+have_target=0
+for a in "$@"; do
+    case "$a" in
+        -target*) have_target=1 ;;
+    esac
+    args+=("$a")
+done
+if [ "$have_target" -eq 0 ]; then
+    args=(-target armv7-apple-ios9 "${args[@]}")
+fi
+
+exec "$REAL" "${args[@]}"

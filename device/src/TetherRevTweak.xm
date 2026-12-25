@@ -6,6 +6,8 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#include <objc/runtime.h>
+#include <substrate.h>
 #include <dlfcn.h>
 #include <notify.h>
 #include <string.h>
@@ -35,10 +37,10 @@ static void tb_log(NSString *fmt, ...) {
     NSLog(@"[TetherRev] %@", msg);
 }
 
-static BOOL tb_enabled(void) {
-    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("Enabled"),
+static BOOL tb_preference(CFStringRef key, BOOL fallback) {
+    CFPropertyListRef v = CFPreferencesCopyAppValue(key,
                           CFSTR("net.tetherrev.tetherrev"));
-    BOOL on = NO;
+    BOOL on = fallback;
     if (v) {
         if (CFGetTypeID(v) == CFBooleanGetTypeID()) on = CFBooleanGetValue(v);
         CFRelease(v);
@@ -87,7 +89,48 @@ static void tb_apply(BOOL on) {
 }
 
 static void tb_refresh(void) {
-    tb_apply(tb_enabled());
+    CFPreferencesAppSynchronize(CFSTR("net.tetherrev.tetherrev"));
+    tb_apply(tb_preference(CFSTR("Enabled"), NO));
+}
+
+@interface SBStatusBarStateAggregator : NSObject
++ (instancetype)sharedInstance;
+- (void)_updateTetheringState;
+- (void)_removeTetheringStatusBarStyleOverrideAssertion;
+@end
+
+static Class gStatusBarAggregator;
+static BOOL gHideBlueBar;
+static void (*tb_orig_update_tethering)(id, SEL);
+
+static void tb_update_tethering(SBStatusBarStateAggregator *aggregator, SEL command) {
+    if (gHideBlueBar) {
+        [aggregator _removeTetheringStatusBarStyleOverrideAssertion];
+        return;
+    }
+    tb_orig_update_tethering(aggregator, command);
+}
+
+static void tb_refresh_blue_bar(void) {
+    if (!gStatusBarAggregator) return;
+    BOOL hide = tb_preference(CFSTR("Enabled"), NO) &&
+                !tb_preference(CFSTR("ShowBlueBar"), YES);
+    if (gHideBlueBar == hide) return;
+
+    gHideBlueBar = hide;
+    [[gStatusBarAggregator sharedInstance] _updateTetheringState];
+}
+
+static void tb_hook_blue_bar(void) {
+    Class aggregator = objc_getClass("SBStatusBarStateAggregator");
+    SEL update = @selector(_updateTetheringState);
+    if (!aggregator || !class_getClassMethod(aggregator, @selector(sharedInstance)) ||
+        !class_getInstanceMethod(aggregator, update) ||
+        !class_getInstanceMethod(aggregator, @selector(_removeTetheringStatusBarStyleOverrideAssertion))) {
+        return;
+    }
+    MSHookMessageEx(aggregator, update, (IMP)tb_update_tethering, (IMP *)&tb_orig_update_tethering);
+    gStatusBarAggregator = aggregator;
 }
 
 %hook SpringBoard
@@ -95,10 +138,12 @@ static void tb_refresh(void) {
 - (void)applicationDidFinishLaunching:(id)app {
     %orig;
     tb_refresh();
+    tb_refresh_blue_bar();
     notify_register_dispatch("net.tetherrev.preferences", &gToken,
                              dispatch_get_main_queue(), ^(int token) {
         (void)token;
         tb_refresh();
+        tb_refresh_blue_bar();
     });
 }
 
@@ -112,3 +157,8 @@ static void tb_refresh(void) {
 }
 
 %end
+
+%ctor {
+    if (objc_getClass("SpringBoard")) tb_hook_blue_bar();
+    %init;
+}

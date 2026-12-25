@@ -1,14 +1,18 @@
-// declared in compat
-#import "tetherrev_compat.h"
-//
-//  TetherRevTweak.m
-//  Preprocessed from TetherRevTweak.xm. MobileSubstrate's MSHookMessageEx is
-//  used directly so this builds with a plain clang command line.
-//
+#line 1 "device/src/TetherRevTweak.xm"
 
-// compat
-// compat
-// compat
+
+
+
+
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#include <objc/runtime.h>
+#include <substrate.h>
+#include <dlfcn.h>
+#include <notify.h>
+#include <string.h>
+#include <unistd.h>
 
 typedef void *NETRBClientRef;
 typedef NETRBClientRef (*NETRBClientCreate_t)(CFAllocatorRef, dispatch_queue_t, void *);
@@ -16,14 +20,12 @@ typedef int (*NETRBClientGetGlobalServiceState_t)(NETRBClientRef, uint32_t *, vo
 typedef int (*NETRBClientSetGlobalServiceState_t)(NETRBClientRef, uint32_t);
 typedef void (*NETRBClientDestroy_t)(NETRBClientRef);
 typedef int (*WiFiManagerClientSetMISDiscoveryState_t)(void *, int, int);
-typedef void (*MSHookMessageEx_t)(Class, SEL, IMP, IMP *);
 
 static NETRBClientCreate_t pCreate;
 static NETRBClientGetGlobalServiceState_t pGetState;
 static NETRBClientSetGlobalServiceState_t pSetState;
 static NETRBClientDestroy_t pDestroy;
 static WiFiManagerClientSetMISDiscoveryState_t pSetDiscovery;
-static MSHookMessageEx_t pMSHookMessageEx;
 
 static int gApplied = -1;
 static int gToken = -1;
@@ -36,10 +38,10 @@ static void tb_log(NSString *fmt, ...) {
     NSLog(@"[TetherRev] %@", msg);
 }
 
-static BOOL tb_enabled(void) {
-    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("Enabled"),
+static BOOL tb_preference(CFStringRef key, BOOL fallback) {
+    CFPropertyListRef v = CFPreferencesCopyAppValue(key,
                           CFSTR("net.tetherrev.tetherrev"));
-    BOOL on = NO;
+    BOOL on = fallback;
     if (v) {
         if (CFGetTypeID(v) == CFBooleanGetTypeID()) on = CFBooleanGetValue(v);
         CFRelease(v);
@@ -50,16 +52,14 @@ static BOOL tb_enabled(void) {
 static void tb_load(void) {
     if (pCreate) return;
     void *netrb = dlopen("/System/Library/PrivateFrameworks/Netrb.framework/Netrb", RTLD_LAZY);
-    if (netrb) {
-        pCreate = (NETRBClientCreate_t)dlsym(netrb, "_NETRBClientCreate");
-        pGetState = (NETRBClientGetGlobalServiceState_t)dlsym(netrb, "_NETRBClientGetGlobalServiceState");
-        pSetState = (NETRBClientSetGlobalServiceState_t)dlsym(netrb, "_NETRBClientSetGlobalServiceState");
-        pDestroy = (NETRBClientDestroy_t)dlsym(netrb, "_NETRBClientDestroy");
-    }
+    if (!netrb) return;
+    pCreate = (NETRBClientCreate_t)dlsym(netrb, "_NETRBClientCreate");
+    pGetState = (NETRBClientGetGlobalServiceState_t)dlsym(netrb, "_NETRBClientGetGlobalServiceState");
+    pSetState = (NETRBClientSetGlobalServiceState_t)dlsym(netrb, "_NETRBClientSetGlobalServiceState");
+    pDestroy = (NETRBClientDestroy_t)dlsym(netrb, "_NETRBClientDestroy");
+
     void *wifi = dlopen("/System/Library/PrivateFrameworks/MobileWiFi.framework/MobileWiFi", RTLD_LAZY);
-    if (wifi) {
-        pSetDiscovery = (WiFiManagerClientSetMISDiscoveryState_t)dlsym(wifi, "_WiFiManagerClientSetMISDiscoveryState");
-    }
+    if (wifi) pSetDiscovery = (WiFiManagerClientSetMISDiscoveryState_t)dlsym(wifi, "_WiFiManagerClientSetMISDiscoveryState");
 }
 
 static void tb_apply(BOOL on) {
@@ -90,47 +90,103 @@ static void tb_apply(BOOL on) {
 }
 
 static void tb_refresh(void) {
-    tb_apply(tb_enabled());
+    CFPreferencesAppSynchronize(CFSTR("net.tetherrev.tetherrev"));
+    tb_apply(tb_preference(CFSTR("Enabled"), NO));
 }
 
-static void tb_sb_finish(UIApplication *self, SEL _cmd, NSDictionary *opts) {
-    IMP orig = NULL;
-    Class cls = objc_getClass("SpringBoard");
-    Method m = class_getInstanceMethod(cls, _cmd);
-    if (m) orig = method_getImplementation(m);
-    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, opts);
+@interface SBStatusBarStateAggregator : NSObject
++ (instancetype)sharedInstance;
+- (void)_updateTetheringState;
+- (void)_removeTetheringStatusBarStyleOverrideAssertion;
+@end
+
+static Class gStatusBarAggregator;
+static BOOL gHideBlueBar;
+static void (*tb_orig_update_tethering)(id, SEL);
+
+static void tb_update_tethering(SBStatusBarStateAggregator *aggregator, SEL command) {
+    if (gHideBlueBar) {
+        [aggregator _removeTetheringStatusBarStyleOverrideAssertion];
+        return;
+    }
+    tb_orig_update_tethering(aggregator, command);
+}
+
+static void tb_refresh_blue_bar(void) {
+    if (!gStatusBarAggregator) return;
+    BOOL hide = tb_preference(CFSTR("Enabled"), NO) &&
+                !tb_preference(CFSTR("ShowBlueBar"), YES);
+    if (gHideBlueBar == hide) return;
+
+    gHideBlueBar = hide;
+    [[gStatusBarAggregator sharedInstance] _updateTetheringState];
+}
+
+static void tb_hook_blue_bar(void) {
+    Class aggregator = objc_getClass("SBStatusBarStateAggregator");
+    SEL update = @selector(_updateTetheringState);
+    if (!aggregator || !class_getClassMethod(aggregator, @selector(sharedInstance)) ||
+        !class_getInstanceMethod(aggregator, update) ||
+        !class_getInstanceMethod(aggregator, @selector(_removeTetheringStatusBarStyleOverrideAssertion))) {
+        return;
+    }
+    MSHookMessageEx(aggregator, update, (IMP)tb_update_tethering, (IMP *)&tb_orig_update_tethering);
+    gStatusBarAggregator = aggregator;
+}
+
+
+#include <substrate.h>
+#if defined(__clang__)
+#if __has_feature(objc_arc)
+#define _LOGOS_SELF_TYPE_NORMAL __unsafe_unretained
+#define _LOGOS_SELF_TYPE_INIT __attribute__((ns_consumed))
+#define _LOGOS_SELF_CONST const
+#define _LOGOS_RETURN_RETAINED __attribute__((ns_returns_retained))
+#else
+#define _LOGOS_SELF_TYPE_NORMAL
+#define _LOGOS_SELF_TYPE_INIT
+#define _LOGOS_SELF_CONST
+#define _LOGOS_RETURN_RETAINED
+#endif
+#else
+#define _LOGOS_SELF_TYPE_NORMAL
+#define _LOGOS_SELF_TYPE_INIT
+#define _LOGOS_SELF_CONST
+#define _LOGOS_RETURN_RETAINED
+#endif
+
+__asm__(".linker_option \"-framework\", \"CydiaSubstrate\"");
+
+@class SpringBoard; @class Preferences;
+static void (*_logos_orig$_ungrouped$SpringBoard$applicationDidFinishLaunching$)(_LOGOS_SELF_TYPE_NORMAL SpringBoard* _LOGOS_SELF_CONST, SEL, id); static void _logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL SpringBoard* _LOGOS_SELF_CONST, SEL, id); static void (*_logos_orig$_ungrouped$Preferences$applicationDidFinishLaunching$)(_LOGOS_SELF_TYPE_NORMAL Preferences* _LOGOS_SELF_CONST, SEL, id); static void _logos_method$_ungrouped$Preferences$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL Preferences* _LOGOS_SELF_CONST, SEL, id);
+
+#line 136 "device/src/TetherRevTweak.xm"
+
+
+static void _logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL SpringBoard* _LOGOS_SELF_CONST __unused self, SEL __unused _cmd, id app) {
+    _logos_orig$_ungrouped$SpringBoard$applicationDidFinishLaunching$(self, _cmd, app);
     tb_refresh();
+    tb_refresh_blue_bar();
     notify_register_dispatch("net.tetherrev.preferences", &gToken,
                              dispatch_get_main_queue(), ^(int token) {
         (void)token;
         tb_refresh();
+        tb_refresh_blue_bar();
     });
 }
 
-static void tb_prefs_finish(UIApplication *self, SEL _cmd, NSDictionary *opts) {
-    IMP orig = NULL;
-    Class cls = objc_getClass("Preferences");
-    Method m = class_getInstanceMethod(cls, _cmd);
-    if (m) orig = method_getImplementation(m);
-    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, opts);
+
+
+
+
+static void _logos_method$_ungrouped$Preferences$applicationDidFinishLaunching$(_LOGOS_SELF_TYPE_NORMAL Preferences* _LOGOS_SELF_CONST __unused self, SEL __unused _cmd, id app) {
+    _logos_orig$_ungrouped$Preferences$applicationDidFinishLaunching$(self, _cmd, app);
     tb_refresh();
 }
 
-__attribute__((constructor))
-static void tetherrev_init(void) {
-    void *substrate = dlopen("/usr/lib/libsubstrate.dylib", RTLD_LAZY);
-    if (substrate) {
-        pMSHookMessageEx = (MSHookMessageEx_t)dlsym(substrate, "MSHookMessageEx");
-    }
-    if (!pMSHookMessageEx) {
-        void *substitute = dlopen("/usr/lib/libsubstitute.dylib", RTLD_LAZY);
-        if (substitute) pMSHookMessageEx = (MSHookMessageEx_t)dlsym(substitute, "MSHookMessageEx");
-    }
-    if (pMSHookMessageEx) {
-        SEL sel = @selector(applicationDidFinishLaunching:);
-        Class sb = objc_getClass("SpringBoard");
-        if (sb) pMSHookMessageEx(sb, sel, (IMP)tb_sb_finish, NULL);
-        Class prefs = objc_getClass("Preferences");
-        if (prefs) pMSHookMessageEx(prefs, sel, (IMP)tb_prefs_finish, NULL);
-    }
+
+
+static __attribute__((constructor)) void _logosLocalCtor_a40d8748(int __attribute__((__unused__)) argc, char __attribute__((__unused__)) **argv, char __attribute__((__unused__)) **envp) {
+    if (objc_getClass("SpringBoard")) tb_hook_blue_bar();
+    {Class _logos_class$_ungrouped$SpringBoard = objc_getClass("SpringBoard"); { MSHookMessageEx(_logos_class$_ungrouped$SpringBoard, @selector(applicationDidFinishLaunching:), (IMP)&_logos_method$_ungrouped$SpringBoard$applicationDidFinishLaunching$, (IMP*)&_logos_orig$_ungrouped$SpringBoard$applicationDidFinishLaunching$);}Class _logos_class$_ungrouped$Preferences = objc_getClass("Preferences"); { MSHookMessageEx(_logos_class$_ungrouped$Preferences, @selector(applicationDidFinishLaunching:), (IMP)&_logos_method$_ungrouped$Preferences$applicationDidFinishLaunching$, (IMP*)&_logos_orig$_ungrouped$Preferences$applicationDidFinishLaunching$);}}
 }

@@ -1,7 +1,8 @@
 #!/bin/bash
-# Rebuild the TetherRev .deb and verify it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-./scripts/package_deb.sh
+export THEOS="${THEOS:-$HOME/theos}"
+export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+make package
 ./scripts/verify_deb.sh

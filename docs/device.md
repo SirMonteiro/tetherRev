@@ -1,36 +1,26 @@
-# TetherRev device notes
+# Device services
 
-## Preferences
+Settings writes `net.tetherrev.tetherrev` for the mobile user. The launchd
+job runs as root and reads the preferences from the mobile user's Library.
+[Preference keys](settings.md).
 
-Domain: `net.tetherrev.tetherrev`
+When enabled, `tetherrevd` waits for the configured interface. Auto mode uses
+`bridge100` when its sole bridge member looks like wired Ethernet. It adds
+`10.43.0.2/24` as an alias and starts `tetherrevdhcp` on that interface.
+The alias is removed on disable if the daemon created it. A preexisting
+address is retained.
 
-| Key | Type | Default |
-|---|---|---|
-| `Enabled` | boolean | false |
-| `WAN` | boolean | true |
-| `Interface` | string | auto |
-| `Proxy` | boolean | false |
-| `ImageConvert` | boolean | false |
-| `CertHandling` | boolean | false |
+The responder offers one lease, `10.43.0.1/24`, and binds to the selected
+interface. The DHCP response leaves router and DNS options absent.
+The daemon retries the responder after an error, including a UDP/67 conflict.
+Observe both roles with the device log and a DHCP capture on the PC.
 
-## Daemon loop
+When **Reverse WAN** is on and `10.43.0.1` answers on the link, the daemon
+installs that IPv4 gateway and publishes `10.43.0.1` in configd's DNS state.
+It records prior state in `/var/run/tetherrev` and restores its own changes
+on disable, loss of the PC, or daemon shutdown. In LAN mode it leaves the
+iPad's existing route and DNS alone. The reverse WAN path still needs
+system and app validation on iOS 9.3.5.
 
-`/usr/bin/tetherrevd` polls the domain every 2 seconds. When `Enabled` is true
-it finds an `en*` interface, assigns `10.43.0.2/24`, and:
-
-- `WAN=1` and host reachable: install a default route to `10.43.0.1`.
-- `WAN=0`: remove the default route (LAN-only).
-- DNS: write `nameserver 10.43.0.1` to `/etc/resolv.conf` and publish
-  `State:/Network/Global/DNS` through `scutil` when available.
-
-It backs up the previous default route and resolver into
-`/var/mobile/Media/TetherRev/` and restores them on disable or uninstall.
-
-## Manual control
-
-```
-tetherrevctl on
-tetherrevctl wan-off
-tetherrevctl iface en2
-tetherrevctl status
-```
+Use `tetherrevctl status` in the iPad shell as an optional diagnostic.
+See [setup and capture commands](use-cases.md).
