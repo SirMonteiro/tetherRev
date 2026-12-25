@@ -10,6 +10,10 @@ enum {
     OPTIONS_START = 240,
     MIN_REPLY_SIZE = 300,
     DATAGRAM_SIZE = 1500,
+    ETH_HEADER_SIZE = 14,
+    IPV4_MIN_HEADER_SIZE = 20,
+    UDP_HEADER_SIZE = 8,
+    MAX_FRAME_SIZE = ETH_HEADER_SIZE + IPV4_MIN_HEADER_SIZE + UDP_HEADER_SIZE + DATAGRAM_SIZE,
     XID_OFFSET = 4,
     FLAGS_OFFSET = 10,
     CIADDR_OFFSET = 12,
@@ -48,6 +52,7 @@ static const uint32_t DeviceAddress = 0xac140a02;
 static const uint32_t LeaseAddress = 0xac140a03;
 static const uint32_t SubnetMask = 0xffffff00;
 static const uint32_t SubnetBroadcast = 0xac140aff;
+static const uint8_t BroadcastMac[MAC_SIZE] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 
 typedef struct {
     uint8_t length;
@@ -76,7 +81,18 @@ typedef struct {
     uint8_t data[DATAGRAM_SIZE];
     size_t size;
     uint32_t destination;
+    uint8_t destinationMac[MAC_SIZE];
+    bool broadcast;
 } Reply;
+
+static uint16_t getUint16(const uint8_t *data) {
+    return (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
+}
+
+static void putUint16(uint8_t *data, uint16_t value) {
+    data[0] = (uint8_t)(value >> 8);
+    data[1] = (uint8_t)(value & 0xff);
+}
 
 static uint32_t getAddress(const uint8_t *data) {
     uint32_t value;
@@ -87,6 +103,25 @@ static uint32_t getAddress(const uint8_t *data) {
 static void putAddress(uint8_t *data, uint32_t value) {
     value = htonl(value);
     memcpy(data, &value, sizeof(value));
+}
+
+static uint32_t checksumAccumulate(uint32_t sum, const uint8_t *data, size_t size) {
+    size_t i = 0;
+    while (i + 1 < size) {
+        sum += getUint16(data + i);
+        i += 2;
+    }
+    if (i < size) {
+        sum += (uint32_t)data[i] << 8;
+    }
+    return sum;
+}
+
+static uint16_t checksumFinish(uint32_t sum) {
+    while (sum >> 16) {
+        sum = (sum & 0xffffu) + (sum >> 16);
+    }
+    return (uint16_t)(~sum & 0xffffu);
 }
 
 static bool parseRequest(const uint8_t *data, size_t size, Request *request) {
@@ -230,17 +265,32 @@ static uint8_t buildReply(const uint8_t *input, size_t size, time_t now, Lease *
     memcpy(reply->data + CHADDR_OFFSET, input + CHADDR_OFFSET, MAC_SIZE);
     putAddress(reply->data + HEADER_SIZE, 0x63825363);
     reply->size = OPTIONS_START;
-    // Older Darwin can rewrite limited broadcast using the first IPv4 interface.
-    reply->destination = SubnetBroadcast;
-    if (response != NAK) {
+
+    bool clientBroadcast = (input[FLAGS_OFFSET] & 0x80) != 0;
+    if (response == NAK) {
+        reply->broadcast = true;
+        reply->destination = INADDR_BROADCAST;
+        memcpy(reply->destinationMac, BroadcastMac, MAC_SIZE);
+    } else {
         if (request.type != INFORM) {
             putAddress(reply->data + YIADDR_OFFSET, LeaseAddress);
         }
         if (request.configuredAddress) {
             putAddress(reply->data + CIADDR_OFFSET, request.configuredAddress);
+            reply->broadcast = false;
             reply->destination = request.configuredAddress;
+            memcpy(reply->destinationMac, input + CHADDR_OFFSET, MAC_SIZE);
+        } else if (clientBroadcast) {
+            reply->broadcast = true;
+            reply->destination = INADDR_BROADCAST;
+            memcpy(reply->destinationMac, BroadcastMac, MAC_SIZE);
+        } else {
+            reply->broadcast = false;
+            reply->destination = LeaseAddress;
+            memcpy(reply->destinationMac, input + CHADDR_OFFSET, MAC_SIZE);
         }
     }
+
     addOption(reply, OPT_MESSAGE_TYPE, sizeof(response), &response);
     addIPOption(reply, OPT_SERVER_ID, DeviceAddress);
     if (response != NAK) {
@@ -260,16 +310,154 @@ static uint8_t buildReply(const uint8_t *input, size_t size, time_t now, Lease *
     return response;
 }
 
+static bool parseEthernetDhcpFrame(const uint8_t *frame, size_t frameLen,
+                                   const uint8_t localMac[MAC_SIZE],
+                                   const uint8_t **dhcpOut, size_t *dhcpLenOut) {
+    if (frameLen < ETH_HEADER_SIZE + IPV4_MIN_HEADER_SIZE + UDP_HEADER_SIZE) {
+        return false;
+    }
+    if (getUint16(frame + 12) != 0x0800u) {
+        return false;
+    }
+    if (localMac && memcmp(frame + MAC_SIZE, localMac, MAC_SIZE) == 0) {
+        return false;
+    }
+
+    const uint8_t *ip = frame + ETH_HEADER_SIZE;
+    if ((ip[0] >> 4) != 4) {
+        return false;
+    }
+    size_t ihl = (size_t)(ip[0] & 0x0fu) * 4u;
+    if (ihl < IPV4_MIN_HEADER_SIZE || ETH_HEADER_SIZE + ihl + UDP_HEADER_SIZE > frameLen) {
+        return false;
+    }
+    size_t ipTotalLen = getUint16(ip + 2);
+    if (ipTotalLen < ihl + UDP_HEADER_SIZE || ETH_HEADER_SIZE + ipTotalLen > frameLen) {
+        return false;
+    }
+    if (ip[9] != IPPROTO_UDP || (getUint16(ip + 6) & 0x3fffu) != 0) {
+        return false;
+    }
+    uint32_t dstIp = getAddress(ip + 16);
+    if (dstIp != INADDR_BROADCAST && dstIp != SubnetBroadcast && dstIp != DeviceAddress) {
+        return false;
+    }
+
+    const uint8_t *udp = ip + ihl;
+    uint16_t srcPort = getUint16(udp);
+    uint16_t dstPort = getUint16(udp + 2);
+    size_t udpLen = getUint16(udp + 4);
+    if (srcPort != DHCP_CLIENT_PORT || dstPort != DHCP_SERVER_PORT) {
+        return false;
+    }
+    if (udpLen < UDP_HEADER_SIZE || ihl + udpLen > ipTotalLen) {
+        return false;
+    }
+
+    *dhcpOut = udp + UDP_HEADER_SIZE;
+    *dhcpLenOut = udpLen - UDP_HEADER_SIZE;
+    return true;
+}
+
+static size_t buildEthernetDhcpFrame(uint8_t *frame, size_t capacity,
+                                     const uint8_t srcMac[MAC_SIZE], uint16_t ipId,
+                                     const Reply *reply) {
+    size_t udpLen = UDP_HEADER_SIZE + reply->size;
+    size_t ipLen = IPV4_MIN_HEADER_SIZE + udpLen;
+    size_t totalLen = ETH_HEADER_SIZE + ipLen;
+    if (totalLen > capacity || ipLen > 0xffffu) {
+        return 0;
+    }
+
+    memset(frame, 0, ETH_HEADER_SIZE + IPV4_MIN_HEADER_SIZE + UDP_HEADER_SIZE);
+    memcpy(frame, reply->destinationMac, MAC_SIZE);
+    memcpy(frame + MAC_SIZE, srcMac, MAC_SIZE);
+    putUint16(frame + 12, 0x0800u);
+
+    uint8_t *ip = frame + ETH_HEADER_SIZE;
+    ip[0] = 0x45;
+    ip[1] = 0x10;
+    putUint16(ip + 2, (uint16_t)ipLen);
+    putUint16(ip + 4, ipId);
+    putUint16(ip + 6, 0);
+    ip[8] = 64;
+    ip[9] = IPPROTO_UDP;
+    putAddress(ip + 12, DeviceAddress);
+    putAddress(ip + 16, reply->destination);
+    putUint16(ip + 10, checksumFinish(checksumAccumulate(0, ip, IPV4_MIN_HEADER_SIZE)));
+
+    uint8_t *udp = ip + IPV4_MIN_HEADER_SIZE;
+    putUint16(udp, DHCP_SERVER_PORT);
+    putUint16(udp + 2, DHCP_CLIENT_PORT);
+    putUint16(udp + 4, (uint16_t)udpLen);
+    memcpy(udp + UDP_HEADER_SIZE, reply->data, reply->size);
+
+    uint8_t pseudo[12];
+    putAddress(pseudo, DeviceAddress);
+    putAddress(pseudo + 4, reply->destination);
+    pseudo[8] = 0;
+    pseudo[9] = IPPROTO_UDP;
+    putUint16(pseudo + 10, (uint16_t)udpLen);
+    uint32_t udpSum = checksumAccumulate(0, pseudo, sizeof(pseudo));
+    udpSum = checksumAccumulate(udpSum, udp, udpLen);
+    uint16_t udpCheck = checksumFinish(udpSum);
+    putUint16(udp + 6, udpCheck ? udpCheck : 0xffffu);
+
+    return totalLen;
+}
+
 #ifndef TETHERREV_DHCP_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <net/if_dl.h>
 #include <stdlib.h>
+#include <sys/ioccom.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <syslog.h>
 #include <unistd.h>
+
+// Darwin XNU bsd/net/bpf.h ABI definitions for iOS ARMv7.
+#define TETHERREV_DLT_EN10MB 1u
+#define TETHERREV_BPF_ALIGNMENT ((size_t)sizeof(int32_t))
+#define TETHERREV_BPF_WORDALIGN(x) (((x) + (TETHERREV_BPF_ALIGNMENT - 1u)) & ~(TETHERREV_BPF_ALIGNMENT - 1u))
+
+struct tetherrev_bpf_timeval32 {
+    int32_t tv_sec;
+    int32_t tv_usec;
+};
+
+struct tetherrev_bpf_hdr {
+    struct tetherrev_bpf_timeval32 bh_tstamp;
+    uint32_t bh_caplen;
+    uint32_t bh_datalen;
+    uint16_t bh_hdrlen;
+};
+
+struct tetherrev_bpf_insn {
+    uint16_t code;
+    uint8_t jt;
+    uint8_t jf;
+    uint32_t k;
+};
+
+struct tetherrev_bpf_program {
+    unsigned int bf_len;
+    struct tetherrev_bpf_insn *bf_insns;
+};
+
+#define TETHERREV_BIOCGBLEN     _IOR('B', 102, unsigned int)
+#define TETHERREV_BIOCSETF      _IOW('B', 103, struct tetherrev_bpf_program)
+#define TETHERREV_BIOCGDLT      _IOR('B', 106, unsigned int)
+#define TETHERREV_BIOCSETIF     _IOW('B', 108, struct ifreq)
+#define TETHERREV_BIOCSRTIMEOUT _IOW('B', 109, struct timeval)
+#define TETHERREV_BIOCIMMEDIATE _IOW('B', 112, unsigned int)
+#define TETHERREV_BIOCSSEESENT  _IOW('B', 119, unsigned int)
 
 static bool preferenceEnabled(CFDictionaryRef prefs, CFStringRef key) {
     CFTypeRef value = prefs ? CFDictionaryGetValue(prefs, key) : NULL;
@@ -310,24 +498,190 @@ static void socketError(const char *interface, const char *operation) {
     fprintf(stderr, "tetherrevdhcp: %s: %s: %s\n", interface, operation, strerror(error));
 }
 
-static bool ownsDeviceAddress(const char *interface) {
+static bool inspectInterface(const char *interface, bool *hasAddress,
+                             bool *hasMac, uint8_t macOut[MAC_SIZE]) {
     struct ifaddrs *addresses;
     if (getifaddrs(&addresses) < 0) {
         return false;
     }
-    bool found = false;
+    bool foundAddress = false;
+    bool foundMac = false;
     for (struct ifaddrs *item = addresses; item; item = item->ifa_next) {
-        if (item->ifa_addr && item->ifa_addr->sa_family == AF_INET &&
-            !strcmp(item->ifa_name, interface) && (item->ifa_flags & IFF_UP)) {
+        if (!item->ifa_addr || strcmp(item->ifa_name, interface) != 0) {
+            continue;
+        }
+        if (item->ifa_addr->sa_family == AF_INET && (item->ifa_flags & IFF_UP)) {
             const struct sockaddr_in *address = (const struct sockaddr_in *)item->ifa_addr;
             if (ntohl(address->sin_addr.s_addr) == DeviceAddress) {
-                found = true;
-                break;
+                foundAddress = true;
+            }
+        } else if (item->ifa_addr->sa_family == AF_LINK) {
+            const struct sockaddr_dl *dl = (const struct sockaddr_dl *)item->ifa_addr;
+            if (dl->sdl_alen == MAC_SIZE) {
+                if (macOut) {
+                    memcpy(macOut, LLADDR(dl), MAC_SIZE);
+                }
+                foundMac = true;
             }
         }
     }
     freeifaddrs(addresses);
-    return found;
+    if (hasAddress) *hasAddress = foundAddress;
+    if (hasMac) *hasMac = foundMac;
+    return true;
+}
+
+static bool ownsDeviceAddress(const char *interface) {
+    bool found = false;
+    return inspectInterface(interface, &found, NULL, NULL) && found;
+}
+
+static int openBpf(const char *interface, unsigned int *bufLenOut) {
+    int fd = -1;
+    char device[32];
+    for (int i = 0; i < 64; i++) {
+        snprintf(device, sizeof(device), "/dev/bpf%d", i);
+        fd = open(device, O_RDWR);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno == EBUSY) {
+            continue;
+        }
+        if (errno == ENOENT && i > 15) {
+            break;
+        }
+        if (errno != ENOENT) {
+            break;
+        }
+    }
+    if (fd < 0) {
+        socketError(interface, "open /dev/bpf");
+        return -1;
+    }
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, interface, sizeof(ifr.ifr_name) - 1);
+    if (ioctl(fd, TETHERREV_BIOCSETIF, &ifr) < 0) {
+        socketError(interface, "BIOCSETIF");
+        close(fd);
+        return -1;
+    }
+
+    unsigned int dlt = 0;
+    if (ioctl(fd, TETHERREV_BIOCGDLT, &dlt) < 0 || dlt != TETHERREV_DLT_EN10MB) {
+        syslog(LOG_ERR, "%s: unsupported BPF link type %u", interface, dlt);
+        close(fd);
+        return -1;
+    }
+
+    unsigned int yes = 1;
+    unsigned int no = 0;
+    struct timeval timeout = {.tv_sec = 5, .tv_usec = 0};
+    if (ioctl(fd, TETHERREV_BIOCIMMEDIATE, &yes) < 0 ||
+        ioctl(fd, TETHERREV_BIOCSRTIMEOUT, &timeout) < 0) {
+        socketError(interface, "configure BPF timing");
+        close(fd);
+        return -1;
+    }
+    (void)ioctl(fd, TETHERREV_BIOCSSEESENT, &no);
+
+    // Classic BPF filter: IPv4 + UDP + unfragmented + src port 68 + dst port 67.
+    static struct tetherrev_bpf_insn filter[] = {
+        {0x28, 0, 0, 12},
+        {0x15, 0, 8, 0x0800u},
+        {0x30, 0, 0, 23},
+        {0x15, 0, 6, IPPROTO_UDP},
+        {0x28, 0, 0, 20},
+        {0x45, 4, 0, 0x3fffu},
+        {0xb1, 0, 0, 14},
+        {0x40, 0, 0, 14},
+        {0x15, 0, 1, ((uint32_t)DHCP_CLIENT_PORT << 16) | DHCP_SERVER_PORT},
+        {0x06, 0, 0, 0xffffu},
+        {0x06, 0, 0, 0},
+    };
+    struct tetherrev_bpf_program program = {
+        .bf_len = (unsigned int)(sizeof(filter) / sizeof(filter[0])),
+        .bf_insns = filter,
+    };
+    if (ioctl(fd, TETHERREV_BIOCSETF, &program) < 0) {
+        socketError(interface, "BIOCSETF (continuing with userspace filter)");
+    }
+
+    unsigned int bufLen = 0;
+    if (ioctl(fd, TETHERREV_BIOCGBLEN, &bufLen) < 0 || bufLen < 2048u) {
+        socketError(interface, "BIOCGBLEN");
+        close(fd);
+        return -1;
+    }
+    *bufLenOut = bufLen;
+    return fd;
+}
+
+static int serveBpf(int fd, const char *interface, const uint8_t localMac[MAC_SIZE],
+                    unsigned int bufLen) {
+    uint8_t *buffer = malloc(bufLen);
+    if (!buffer) {
+        socketError(interface, "malloc BPF buffer");
+        return EXIT_FAILURE;
+    }
+    fprintf(stderr, "tetherrevdhcp: %s BPF, lease 172.20.10.3/24\n", interface);
+    syslog(LOG_NOTICE, "%s BPF, lease 172.20.10.3/24", interface);
+
+    Lease lease = {0};
+    Reply reply;
+    uint8_t txFrame[MAX_FRAME_SIZE];
+    uint16_t ipId = 1;
+
+    for (;;) {
+        ssize_t n = read(fd, buffer, bufLen);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            socketError(interface, "read BPF");
+            break;
+        }
+        if (n == 0) {
+            if (!ownsDeviceAddress(interface)) {
+                syslog(LOG_NOTICE, "%s lost 172.20.10.2, stopping", interface);
+                break;
+            }
+            continue;
+        }
+        size_t offset = 0;
+        while (offset + sizeof(struct tetherrev_bpf_hdr) <= (size_t)n) {
+            struct tetherrev_bpf_hdr hdr;
+            memcpy(&hdr, buffer + offset, sizeof(hdr));
+            if (hdr.bh_hdrlen < sizeof(hdr) ||
+                offset + hdr.bh_hdrlen + hdr.bh_caplen > (size_t)n) {
+                break;
+            }
+            const uint8_t *dhcp = NULL;
+            size_t dhcpLen = 0;
+            if (parseEthernetDhcpFrame(buffer + offset + hdr.bh_hdrlen, hdr.bh_caplen,
+                                       localMac, &dhcp, &dhcpLen)) {
+                uint8_t response = buildReply(dhcp, dhcpLen, time(NULL), &lease, &reply);
+                if (response) {
+                    size_t txLen = buildEthernetDhcpFrame(txFrame, sizeof(txFrame),
+                                                          localMac, ipId++, &reply);
+                    if (!txLen || write(fd, txFrame, txLen) < 0) {
+                        socketError(interface, "write BPF DHCP reply");
+                    } else {
+                        const char *type = response == OFFER ? "OFFER" : response == ACK ? "ACK" : "NAK";
+                        syslog(LOG_INFO, "%s sent DHCP %s via bpf", interface, type);
+                        fprintf(stderr, "tetherrevdhcp: %s %s (bpf)\n", interface, type);
+                    }
+                }
+            }
+            size_t step = TETHERREV_BPF_WORDALIGN((size_t)hdr.bh_hdrlen + (size_t)hdr.bh_caplen);
+            if (!step || offset + step > (size_t)n) {
+                break;
+            }
+            offset += step;
+        }
+    }
+    free(buffer);
+    return EXIT_FAILURE;
 }
 
 static int openServer(const char *interface, unsigned int index) {
@@ -337,6 +691,10 @@ static int openServer(const char *interface, unsigned int index) {
         return -1;
     }
     int yes = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#ifdef SO_REUSEPORT
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
+#endif
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index)) < 0 ||
         setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &yes, sizeof(yes)) < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes)) < 0) {
@@ -377,11 +735,19 @@ static bool arrivedOnInterface(struct msghdr *message, unsigned int index) {
 }
 
 static ssize_t sendReply(int fd, Reply *reply) {
+    // UDP fallback uses directed subnet broadcast when client has no IPv4 yet,
+    // avoiding Darwin's limited-broadcast interface rewrite and missing ARP.
+    uint32_t destinationIp = (reply->broadcast || reply->destination == LeaseAddress)
+                           ? SubnetBroadcast : reply->destination;
+    if (reply->data[CIADDR_OFFSET] || reply->data[CIADDR_OFFSET + 1] ||
+        reply->data[CIADDR_OFFSET + 2] || reply->data[CIADDR_OFFSET + 3]) {
+        destinationIp = reply->destination;
+    }
     struct sockaddr_in destination = {
         .sin_len = sizeof(destination),
         .sin_family = AF_INET,
         .sin_port = htons(DHCP_CLIENT_PORT),
-        .sin_addr = {htonl(reply->destination)},
+        .sin_addr = {htonl(destinationIp)},
     };
     struct iovec data = {reply->data, reply->size};
     union {
@@ -418,17 +784,32 @@ int main(int argc, char **argv) {
     openlog("tetherrevdhcp", LOG_PID, LOG_DAEMON);
     const char *interface = argv[1];
     unsigned int index = if_nametoindex(interface);
-    if (!index || !ownsDeviceAddress(interface)) {
+    bool hasAddress = false;
+    bool hasMac = false;
+    uint8_t localMac[MAC_SIZE] = {0};
+    if (!index || !inspectInterface(interface, &hasAddress, &hasMac, localMac) || !hasAddress) {
         syslog(LOG_ERR, "%s must be up with 172.20.10.2", interface);
         fprintf(stderr, "tetherrevdhcp: %s must be up with 172.20.10.2\n", interface);
         return EXIT_FAILURE;
     }
+
+    if (hasMac) {
+        unsigned int bufLen = 0;
+        int bpfFd = openBpf(interface, &bufLen);
+        if (bpfFd >= 0) {
+            int result = serveBpf(bpfFd, interface, localMac, bufLen);
+            close(bpfFd);
+            return result;
+        }
+        syslog(LOG_WARNING, "%s BPF unavailable, falling back to UDP/67", interface);
+    }
+
     int fd = openServer(interface, index);
     if (fd < 0) {
         return EXIT_FAILURE;
     }
-    fprintf(stderr, "tetherrevdhcp: %s UDP/67, lease 172.20.10.3/24\n", interface);
-    syslog(LOG_NOTICE, "%s UDP/67, lease 172.20.10.3/24", interface);
+    fprintf(stderr, "tetherrevdhcp: %s UDP/67 fallback, lease 172.20.10.3/24\n", interface);
+    syslog(LOG_NOTICE, "%s UDP/67 fallback, lease 172.20.10.3/24", interface);
     Lease lease = {0};
     Reply reply;
     bool reportedScopeMismatch = false;
@@ -471,8 +852,8 @@ int main(int argc, char **argv) {
                 socketError(interface, "send DHCP reply");
             } else {
                 const char *type = response == OFFER ? "OFFER" : response == ACK ? "ACK" : "NAK";
-                syslog(LOG_INFO, "%s sent DHCP %s", interface, type);
-                fprintf(stderr, "tetherrevdhcp: %s %s\n", interface, type);
+                syslog(LOG_INFO, "%s sent DHCP %s via udp", interface, type);
+                fprintf(stderr, "tetherrevdhcp: %s %s (udp)\n", interface, type);
             }
         }
     }

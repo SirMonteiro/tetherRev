@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -12,16 +13,19 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gabriel/tetherrev/internal/dhcpsrv"
 	"github.com/gabriel/tetherrev/internal/dnssrv"
 	"github.com/gabriel/tetherrev/internal/hostnet"
 	"github.com/gabriel/tetherrev/internal/proxy"
 )
 
 const (
-	hostIP   = "10.43.0.1"
-	deviceIP = "10.43.0.2"
-	prefix   = 24
-	stateDir = "/run/tetherrev"
+	wanHostIP   = "10.42.0.1"
+	wanDeviceIP = "10.42.0.2"
+	lanHostIP   = "172.20.10.3"
+	lanDeviceIP = "172.20.10.2"
+	prefix      = 24
+	stateDir    = "/run/tetherrev"
 )
 
 type config struct {
@@ -36,6 +40,8 @@ type config struct {
 
 type state struct {
 	Iface    string         `json:"iface"`
+	HostIP   string         `json:"host_ip"`
+	DeviceIP string         `json:"device_ip"`
 	Upstream string         `json:"upstream,omitempty"`
 	Started  time.Time      `json:"started"`
 	WAN      bool           `json:"wan"`
@@ -117,7 +123,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Println(`tetherrev - USB NCM LAN for legacy iOS
+	fmt.Println(`tetherrev - USB NCM LAN and reverse WAN helper for legacy iOS
 
 Usage:
   tetherrev [--iface IFACE] [--wan|--no-wan] [--proxy] [--rewrite] [--adblock] [--max-image PX]
@@ -125,11 +131,11 @@ Usage:
   tetherrev --cleanup
 
 Defaults:
-  host address 10.43.0.1/24, device 10.43.0.2/24
-  The iPad assigns the host address by DHCP. The helper reuses it or adds it if missing.
-  WAN mode runs DNS on 10.43.0.1:53 and forwards IPv4 through the host's upstream.
+  --wan (default): host 10.42.0.1/24, DHCP lease 10.42.0.2/24 for the iPad,
+    DNS on 10.42.0.1:53, and IPv4 NAT via the host's upstream.
+  --no-wan: LAN-only mode, host 172.20.10.3/24, iPad 172.20.10.2/24 (iPad owns DHCP).
 
-The optional --proxy feature is an HTTP proxy at 10.43.0.1:8080 for image
+The optional --proxy feature is an HTTP proxy at <host>:8080 for image
 conversion / rewriting / ad blocking. It is not required for normal TCP,
 UDP, or QUIC traffic.`)
 }
@@ -153,7 +159,11 @@ func run(cfg config) (runErr error) {
 	if err != nil {
 		return err
 	}
-	st := state{Iface: iface, Started: time.Now(), WAN: cfg.WAN}
+	hostIP, deviceIP := lanHostIP, lanDeviceIP
+	if cfg.WAN {
+		hostIP, deviceIP = wanHostIP, wanDeviceIP
+	}
+	st := state{Iface: iface, HostIP: hostIP, DeviceIP: deviceIP, Started: time.Now(), WAN: cfg.WAN}
 	if cfg.WAN {
 		st.Upstream, err = hostnet.UpstreamInterface()
 		if err != nil {
@@ -181,13 +191,20 @@ func run(cfg config) (runErr error) {
 		return err
 	}
 
-	serviceErr := make(chan error, 1)
+	serviceErr := make(chan error, 2)
 	if cfg.WAN {
+		dhcp, err := dhcpsrv.New(iface, netip.MustParseAddr(hostIP), netip.MustParseAddr(deviceIP))
+		if err != nil {
+			return fmt.Errorf("dhcp: %w", err)
+		}
+		defer dhcp.Close()
+
 		dns, err := dnssrv.New(hostIP, nil)
 		if err != nil {
 			return fmt.Errorf("dns: %w", err)
 		}
 		defer dns.Close()
+
 		st.Rules, st.PrevFwd, err = hostnet.EnableNAT(iface, st.Upstream, deviceIP+"/32")
 		if err != nil {
 			return err
@@ -195,12 +212,13 @@ func run(cfg config) (runErr error) {
 		if err := saveState(cfg.StateFile, st); err != nil {
 			return err
 		}
-		go func() { serviceErr <- dns.Serve() }()
+		go func() { serviceErr <- fmt.Errorf("DHCP listener stopped: %w", dhcp.Serve()) }()
+		go func() { serviceErr <- fmt.Errorf("DNS listener stopped: %w", dns.Serve()) }()
 	}
 
 	fmt.Printf("TetherRev: %s is %s/24, iPad is %s/24\n", iface, hostIP, deviceIP)
 	if cfg.WAN {
-		fmt.Printf("WAN: NAT via %s, DNS on %s:53\n", st.Upstream, hostIP)
+		fmt.Printf("WAN: DHCP on %s:67, DNS on %s:53, NAT via %s\n", iface, hostIP, st.Upstream)
 	} else {
 		fmt.Println("WAN: disabled (LAN-only mode)")
 	}
@@ -216,7 +234,7 @@ func run(cfg config) (runErr error) {
 			return err
 		}
 		defer px.Close()
-		fmt.Println("optional proxy: http://10.43.0.1:8080")
+		fmt.Printf("optional proxy: http://%s:8080\n", hostIP)
 	}
 
 	statusSrv := &http.Server{Addr: hostIP + ":8081", Handler: proxy.StatusHandler(func() map[string]any {
@@ -237,11 +255,19 @@ func run(cfg config) (runErr error) {
 		fmt.Println("\nTetherRev: cleaning up")
 		return nil
 	case err := <-serviceErr:
-		return fmt.Errorf("DNS listener stopped: %w", err)
+		return err
 	}
 }
 
 func cleanupState(st state, stateFile string) error {
+	hostIP := st.HostIP
+	if hostIP == "" {
+		if st.WAN {
+			hostIP = wanHostIP
+		} else {
+			hostIP = lanHostIP
+		}
+	}
 	err := hostnet.DisableNAT(st.Rules, st.PrevFwd)
 	if st.AddedIP {
 		err = errors.Join(err, hostnet.Remove(st.Iface, hostIP, prefix))
@@ -284,6 +310,10 @@ func printStatus(path string) error {
 	var st state
 	if err := json.Unmarshal(b, &st); err != nil {
 		return fmt.Errorf("unreadable state: %w", err)
+	}
+	hostIP, deviceIP := st.HostIP, st.DeviceIP
+	if hostIP == "" {
+		hostIP, deviceIP = wanHostIP, wanDeviceIP
 	}
 	fmt.Printf("iface=%s host=%s/24 device=%s/24 wan=%v upstream=%s since=%s\n",
 		st.Iface, hostIP, deviceIP, st.WAN, st.Upstream, st.Started.Format(time.RFC3339))

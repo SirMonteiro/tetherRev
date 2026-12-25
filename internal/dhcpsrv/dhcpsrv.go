@@ -65,6 +65,7 @@ type request struct {
 	kind      byte
 	server    netip.Addr
 	requested netip.Addr
+	clientID  []byte
 }
 
 func parseOptions(buf []byte) (request, bool) {
@@ -99,6 +100,11 @@ func parseOptions(buf []byte) (request, bool) {
 				return req, false
 			}
 			req.kind = value[0]
+		case 61:
+			if len(value) < 2 || len(req.clientID) != 0 {
+				return req, false
+			}
+			req.clientID = append([]byte(nil), value...)
 		}
 	}
 	return req, false
@@ -146,11 +152,17 @@ func (s *Server) reply(packet []byte, now time.Time) ([]byte, netip.Addr) {
 			s.expires = time.Time{}
 		}
 		return nil, netip.Addr{}
+	case 8:
+		if currentIP != s.lease {
+			return nil, netip.Addr{}
+		}
+		kind = 5
+		dst = currentIP
 	default:
 		return nil, netip.Addr{}
 	}
 
-	reply := make([]byte, 240, 300)
+	reply := make([]byte, 240, 320)
 	reply[0], reply[1], reply[2] = 2, 1, 6
 	copy(reply[4:12], packet[4:12])
 	copy(reply[28:44], packet[28:44])
@@ -158,14 +170,30 @@ func (s *Server) reply(packet []byte, now time.Time) ([]byte, netip.Addr) {
 	reply = append(reply, 53, 1, kind, 54, 4)
 	reply = append(reply, s.gateway.AsSlice()...)
 	if kind != 6 {
-		copy(reply[16:20], s.lease.AsSlice())
-		reply = append(reply, 1, 4, 255, 255, 255, 0, 3, 4)
+		if req.kind != 8 {
+			copy(reply[16:20], s.lease.AsSlice())
+		}
+		if currentIP == s.lease {
+			copy(reply[12:16], currentIP.AsSlice())
+		}
+		bcast := s.gateway.As4()
+		bcast[3] = 255
+		reply = append(reply, 1, 4, 255, 255, 255, 0, 28, 4, bcast[0], bcast[1], bcast[2], bcast[3], 3, 4)
 		reply = append(reply, s.gateway.AsSlice()...)
 		reply = append(reply, 6, 4)
 		reply = append(reply, s.gateway.AsSlice()...)
-		reply = append(reply, 51, 4)
-		reply = binary.BigEndian.AppendUint32(reply, uint32(leaseTime/time.Second))
+		if req.kind != 8 {
+			reply = append(reply, 51, 4)
+			reply = binary.BigEndian.AppendUint32(reply, uint32(leaseTime/time.Second))
+		}
+	}
+	if len(req.clientID) > 0 {
+		reply = append(reply, 61, byte(len(req.clientID)))
+		reply = append(reply, req.clientID...)
 	}
 	reply = append(reply, 255)
-	return reply[:300], dst
+	if len(reply) < 300 {
+		reply = append(reply, make([]byte, 300-len(reply))...)
+	}
+	return reply, dst
 }
