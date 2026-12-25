@@ -1,159 +1,171 @@
 package dhcpsrv
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
-	"sync"
+	"net/netip"
 	"time"
 )
 
-// Server is a minimal DHCPv4 server with a single fixed lease.
+const leaseTime = 2 * time.Minute
+
+var (
+	cookie    = [4]byte{0x63, 0x82, 0x53, 0x63}
+	broadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+)
+
 type Server struct {
-	Conn     *net.UDPConn
-	ServerIP net.IP
-	DeviceIP net.IP
-	Mask     net.IP
-	Router   net.IP
-	DNS      []net.IP
-	Lease    time.Duration
-	mtx      sync.Mutex
-	stop     chan struct{}
+	conn    *net.UDPConn
+	control []byte
+	gateway netip.Addr
+	lease   netip.Addr
+	owner   [6]byte
+	expires time.Time
 }
 
-// New binds 0.0.0.0:67 and returns a server. Call Serve.
-func New(bindIP, serverIP, deviceIP, mask, router net.IP, dns []net.IP) (*Server, error) {
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 67})
-	if err != nil {
-		return nil, fmt.Errorf("dhcp listen: %w", err)
+func New(iface string, gateway, lease netip.Addr) (*Server, error) {
+	if iface == "" || !gateway.Is4() || !lease.Is4() || gateway == lease ||
+		!netip.PrefixFrom(gateway, 24).Contains(lease) {
+		return nil, fmt.Errorf("DHCP requires an interface and distinct IPv4 addresses on one /24 subnet")
 	}
-	return &Server{
-		Conn:     conn,
-		ServerIP: serverIP.To4(),
-		DeviceIP: deviceIP.To4(),
-		Mask:     mask.To4(),
-		Router:   router.To4(),
-		DNS:      dns,
-		Lease:    24 * time.Hour,
-		stop:     make(chan struct{}),
-	}, nil
+	conn, control, err := listen(iface, gateway)
+	if err != nil {
+		return nil, fmt.Errorf("DHCP listen on %s: %w", iface, err)
+	}
+	return &Server{conn: conn, control: control, gateway: gateway, lease: lease}, nil
 }
 
 func (s *Server) Close() error {
-	if s.Conn != nil {
-		return s.Conn.Close()
-	}
-	return nil
+	return s.conn.Close()
 }
 
-// Serve loops until the socket is closed.
 func (s *Server) Serve() error {
 	buf := make([]byte, 1500)
 	for {
-		n, addr, err := s.Conn.ReadFromUDP(buf)
+		n, addr, err := s.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			return err
 		}
-		req := append([]byte(nil), buf[:n]...)
-		resp := s.handle(req)
-		if resp == nil {
+		if addr.Port() != 68 {
 			continue
 		}
-		dst := &net.UDPAddr{IP: net.IPv4bcast, Port: 68}
-		if binary.BigEndian.Uint16(resp[10:12])&0x8000 != 0 {
-			dst = addr
+		reply, dst := s.reply(buf[:n], time.Now())
+		if reply == nil {
+			continue
 		}
-		_, _ = s.Conn.WriteToUDP(resp, dst)
+		if _, _, err := s.conn.WriteMsgUDPAddrPort(reply, s.control, netip.AddrPortFrom(dst, 68)); err != nil {
+			return fmt.Errorf("DHCP reply: %w", err)
+		}
 	}
 }
 
-func (s *Server) handle(req []byte) []byte {
-	if len(req) < 240 || req[0] != 1 {
-		return nil
-	}
-	op, htype, hlen := req[0], req[1], req[2]
-	_ = op
-	xid := req[4:8]
-	flags := binary.BigEndian.Uint16(req[10:12])
-	ciaddr := net.IP(req[12:16])
-	chaddr := req[28:44]
+type request struct {
+	kind      byte
+	server    netip.Addr
+	requested netip.Addr
+}
 
-	// Parse the options we care about.
-	var msgType byte = 1
-	var requested net.IP
-	for i := 240; i < len(req); {
-		code := req[i]
-		if code == 255 {
-			break
-		}
-		if i+1 >= len(req) {
-			break
-		}
-		l := int(req[i+1])
-		if i+2+l > len(req) {
-			break
-		}
-		val := req[i+2 : i+2+l]
+func parseOptions(buf []byte) (request, bool) {
+	var req request
+	for len(buf) > 0 {
+		code := buf[0]
+		buf = buf[1:]
 		switch code {
-		case 53:
-			if l >= 1 {
-				msgType = val[0]
+		case 0:
+			continue
+		case 255:
+			return req, req.kind != 0
+		}
+		if len(buf) == 0 || len(buf) <= int(buf[0]) {
+			return req, false
+		}
+		value := buf[1 : 1+int(buf[0])]
+		buf = buf[1+len(value):]
+		switch code {
+		case 50, 54:
+			if len(value) != 4 {
+				return req, false
 			}
-		case 50:
-			if l == 4 {
-				requested = net.IP(val).To4()
+			addr := netip.AddrFrom4([4]byte(value))
+			if code == 50 {
+				req.requested = addr
+			} else {
+				req.server = addr
+			}
+		case 53:
+			if len(value) != 1 || req.kind != 0 {
+				return req, false
+			}
+			req.kind = value[0]
+		}
+	}
+	return req, false
+}
+
+func (s *Server) reply(packet []byte, now time.Time) ([]byte, netip.Addr) {
+	if len(packet) < 240 || packet[0] != 1 || packet[1] != 1 || packet[2] != 6 ||
+		!bytes.Equal(packet[236:240], cookie[:]) || binary.BigEndian.Uint32(packet[24:28]) != 0 {
+		return nil, netip.Addr{}
+	}
+	req, ok := parseOptions(packet[240:])
+	if !ok || (req.server.IsValid() && req.server != s.gateway) {
+		return nil, netip.Addr{}
+	}
+	client := [6]byte(packet[28:34])
+	currentIP := netip.AddrFrom4([4]byte(packet[12:16]))
+	if now.Before(s.expires) && client != s.owner {
+		return nil, netip.Addr{}
+	}
+
+	var kind byte
+	dst := broadcast
+	switch req.kind {
+	case 1:
+		kind = 2
+	case 3:
+		requested := req.requested
+		if !requested.IsValid() {
+			requested = currentIP
+		}
+		if requested.IsUnspecified() {
+			return nil, netip.Addr{}
+		}
+		if requested != s.lease {
+			kind = 6
+		} else {
+			kind = 5
+			s.owner, s.expires = client, now.Add(leaseTime)
+			if currentIP == s.lease {
+				dst = currentIP
 			}
 		}
-		i += 2 + l
-	}
-	_ = requested
-	if ciaddr.To4() != nil && !ciaddr.Equal(net.IPv4zero) && !ciaddr.Equal(s.ServerIP) {
-		// A client that already has an address; we still answer renewals for
-		// the fixed lease.
-	}
-
-	resp := make([]byte, 240)
-	resp[0] = 2 // BOOTREPLY
-	resp[1] = htype
-	resp[2] = hlen
-	copy(resp[4:8], xid)
-	resp[10] = byte(flags >> 8)
-	resp[11] = byte(flags)
-	copy(resp[16:20], s.DeviceIP) // yiaddr
-	copy(resp[20:24], s.ServerIP) // siaddr
-	copy(resp[28:44], chaddr)
-	copy(resp[236:240], []byte{0x63, 0x82, 0x53, 0x63})
-
-	opts := []byte{53, 1, 2} // OFFER
-	switch msgType {
-	case 1: // DISCOVER
-		opts = []byte{53, 1, 2}
-	case 3: // REQUEST
-		opts = []byte{53, 1, 5}
-	case 4: // DECLINE
-		return nil
-	case 7: // RELEASE
-		return nil
-	case 8: // INFORM
-		opts = []byte{53, 1, 5}
+	case 7:
+		if client == s.owner && currentIP == s.lease {
+			s.expires = time.Time{}
+		}
+		return nil, netip.Addr{}
+	default:
+		return nil, netip.Addr{}
 	}
 
-	opts = append(opts, 1, 4)
-	opts = append(opts, s.Mask...)
-	opts = append(opts, 3, 4)
-	opts = append(opts, s.Router...)
-	opts = append(opts, 6, byte(4*len(s.DNS)))
-	for _, d := range s.DNS {
-		opts = append(opts, d.To4()...)
+	reply := make([]byte, 240, 300)
+	reply[0], reply[1], reply[2] = 2, 1, 6
+	copy(reply[4:12], packet[4:12])
+	copy(reply[28:44], packet[28:44])
+	copy(reply[236:240], cookie[:])
+	reply = append(reply, 53, 1, kind, 54, 4)
+	reply = append(reply, s.gateway.AsSlice()...)
+	if kind != 6 {
+		copy(reply[16:20], s.lease.AsSlice())
+		reply = append(reply, 1, 4, 255, 255, 255, 0, 3, 4)
+		reply = append(reply, s.gateway.AsSlice()...)
+		reply = append(reply, 6, 4)
+		reply = append(reply, s.gateway.AsSlice()...)
+		reply = append(reply, 51, 4)
+		reply = binary.BigEndian.AppendUint32(reply, uint32(leaseTime/time.Second))
 	}
-	opts = append(opts, 51, 4)
-	var lease [4]byte
-	binary.BigEndian.PutUint32(lease[:], uint32(s.Lease/time.Second))
-	opts = append(opts, lease[:]...)
-	opts = append(opts, 54, 4)
-	opts = append(opts, s.ServerIP...)
-	opts = append(opts, 255)
-
-	resp = append(resp, opts...)
-	return resp
+	reply = append(reply, 255)
+	return reply[:300], dst
 }

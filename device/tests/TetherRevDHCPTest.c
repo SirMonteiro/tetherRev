@@ -39,32 +39,38 @@ static const uint8_t *option(const Reply *reply, uint8_t type) {
 int main(void) {
     Lease lease = {0};
     Reply reply = {0};
-    Reply request = packet(DISCOVER, 1, 0, 0, 0);
+    Reply request = packet(DISCOVER, 1, 0, 0xac140a03, 0);
     assert(buildReply(request.data, request.size, 1, &lease, &reply) == OFFER);
-    assert(reply.destination == INADDR_BROADCAST);
+    assert(reply.destination == 0xac140aff);
     assert(reply.size == MIN_REPLY_SIZE);
     assert(getAddress(reply.data + XID_OFFSET) == 0x10203040);
-    assert(getAddress(reply.data + YIADDR_OFFSET) == LeaseAddress);
+    assert(getAddress(reply.data + YIADDR_OFFSET) == 0xac140a03);
     assert(*option(&reply, OPT_MESSAGE_TYPE) == OFFER);
     assert(getAddress(option(&reply, OPT_MASK)) == SubnetMask);
-    assert(getAddress(option(&reply, OPT_SERVER_ID)) == DeviceAddress);
+    assert(getAddress(option(&reply, OPT_SERVER_ID)) == 0xac140a02);
+    assert(getAddress(option(&reply, OPT_BROADCAST)) == 0xac140aff);
     assert(getAddress(option(&reply, OPT_LEASE_TIME)) == LEASE_SECONDS);
     assert(option(&reply, OPT_CLIENT_ID)[6] == 1);
     assert(option(&reply, 3) == NULL);
     assert(option(&reply, 6) == NULL);
 
+    request = packet(DISCOVER, 1, 0, 0x0a2b0001, 0);
+    assert(buildReply(request.data, request.size, 2, &lease, &reply) == OFFER);
+    assert(getAddress(reply.data + YIADDR_OFFSET) == LeaseAddress);
+
     request = packet(REQUEST, 1, 0, LeaseAddress, 0x0a2b0003);
     assert(buildReply(request.data, request.size, 2, &lease, &reply) == 0);
     assert(lease.state == FREE);
 
-    request = packet(REQUEST, 1, 0, 0xac140a03, 0);
+    request = packet(REQUEST, 1, 0, 0x0a2b0001, 0);
     assert(buildReply(request.data, request.size, 3, &lease, &reply) == NAK);
+    assert(reply.destination == SubnetBroadcast);
     assert(getAddress(reply.data + YIADDR_OFFSET) == 0);
     assert(option(&reply, OPT_MASK) == NULL);
 
     request = packet(REQUEST, 1, 0, LeaseAddress, DeviceAddress);
     assert(buildReply(request.data, request.size, 4, &lease, &reply) == ACK);
-    assert(reply.destination == INADDR_BROADCAST);
+    assert(reply.destination == SubnetBroadcast);
     request = packet(DISCOVER, 2, 0, 0, 0);
     assert(buildReply(request.data, request.size, 5, &lease, &reply) == 0);
 

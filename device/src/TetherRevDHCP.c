@@ -44,10 +44,10 @@ enum {
     DHCP_CLIENT_PORT = 68,
 };
 
-static const uint32_t DeviceAddress = 0x0a2b0002;
-static const uint32_t LeaseAddress = 0x0a2b0001;
+static const uint32_t DeviceAddress = 0xac140a02;
+static const uint32_t LeaseAddress = 0xac140a03;
 static const uint32_t SubnetMask = 0xffffff00;
-static const uint32_t SubnetBroadcast = 0x0a2b00ff;
+static const uint32_t SubnetBroadcast = 0xac140aff;
 
 typedef struct {
     uint8_t length;
@@ -230,7 +230,8 @@ static uint8_t buildReply(const uint8_t *input, size_t size, time_t now, Lease *
     memcpy(reply->data + CHADDR_OFFSET, input + CHADDR_OFFSET, MAC_SIZE);
     putAddress(reply->data + HEADER_SIZE, 0x63825363);
     reply->size = OPTIONS_START;
-    reply->destination = INADDR_BROADCAST;
+    // Older Darwin can rewrite limited broadcast using the first IPv4 interface.
+    reply->destination = SubnetBroadcast;
     if (response != NAK) {
         if (request.type != INFORM) {
             putAddress(reply->data + YIADDR_OFFSET, LeaseAddress);
@@ -303,10 +304,10 @@ static int printPreferences(void) {
     return EXIT_SUCCESS;
 }
 
-static void socketError(const char *operation) {
+static void socketError(const char *interface, const char *operation) {
     int error = errno;
-    syslog(LOG_ERR, "%s: %s", operation, strerror(error));
-    fprintf(stderr, "tetherrevdhcp: %s: %s\n", operation, strerror(error));
+    syslog(LOG_ERR, "%s: %s: %s", interface, operation, strerror(error));
+    fprintf(stderr, "tetherrevdhcp: %s: %s: %s\n", interface, operation, strerror(error));
 }
 
 static bool ownsDeviceAddress(const char *interface) {
@@ -329,17 +330,17 @@ static bool ownsDeviceAddress(const char *interface) {
     return found;
 }
 
-static int openServer(unsigned int index) {
+static int openServer(const char *interface, unsigned int index) {
     int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {
-        socketError("socket");
+        socketError(interface, "socket");
         return -1;
     }
     int yes = 1;
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index)) < 0 ||
         setsockopt(fd, IPPROTO_IP, IP_RECVPKTINFO, &yes, sizeof(yes)) < 0 ||
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes)) < 0) {
-        socketError("bind socket to USB interface");
+        socketError(interface, "bind socket to USB interface");
         close(fd);
         return -1;
     }
@@ -349,7 +350,7 @@ static int openServer(unsigned int index) {
         .sin_port = htons(DHCP_SERVER_PORT),
     };
     if (bind(fd, (struct sockaddr *)&listenAddress, sizeof(listenAddress)) < 0) {
-        socketError("bind UDP/67");
+        socketError(interface, "bind UDP/67");
         close(fd);
         return -1;
     }
@@ -403,13 +404,7 @@ static ssize_t sendReply(int fd, Reply *reply) {
         .ipi_spec_dst = {htonl(DeviceAddress)},
     };
     memcpy(CMSG_DATA(address), &info, sizeof(info));
-    ssize_t sent = sendmsg(fd, &message, 0);
-    if (sent < 0 && reply->destination == INADDR_BROADCAST &&
-        (errno == EHOSTUNREACH || errno == ENETUNREACH)) {
-        destination.sin_addr.s_addr = htonl(SubnetBroadcast);
-        sent = sendmsg(fd, &message, 0);
-    }
-    return sent;
+    return sendmsg(fd, &message, 0);
 }
 
 int main(int argc, char **argv) {
@@ -424,17 +419,19 @@ int main(int argc, char **argv) {
     const char *interface = argv[1];
     unsigned int index = if_nametoindex(interface);
     if (!index || !ownsDeviceAddress(interface)) {
-        fprintf(stderr, "tetherrevdhcp: %s does not have 10.43.0.2\n", interface);
+        syslog(LOG_ERR, "%s must be up with 172.20.10.2", interface);
+        fprintf(stderr, "tetherrevdhcp: %s must be up with 172.20.10.2\n", interface);
         return EXIT_FAILURE;
     }
-    int fd = openServer(index);
+    int fd = openServer(interface, index);
     if (fd < 0) {
         return EXIT_FAILURE;
     }
-    fprintf(stderr, "tetherrevdhcp: %s UDP/67, lease 10.43.0.1/24\n", interface);
-    syslog(LOG_NOTICE, "%s UDP/67, lease 10.43.0.1/24", interface);
+    fprintf(stderr, "tetherrevdhcp: %s UDP/67, lease 172.20.10.3/24\n", interface);
+    syslog(LOG_NOTICE, "%s UDP/67, lease 172.20.10.3/24", interface);
     Lease lease = {0};
     Reply reply;
+    bool reportedScopeMismatch = false;
     for (;;) {
         uint8_t packet[DATAGRAM_SIZE];
         struct iovec data = {packet, sizeof(packet)};
@@ -454,18 +451,27 @@ int main(int argc, char **argv) {
         ssize_t size = recvmsg(fd, &message, 0);
         if (size < 0) {
             if (errno == EINTR) continue;
-            socketError("recvmsg");
+            socketError(interface, "recvmsg");
             break;
         }
-        if (sender.sin_port != htons(DHCP_CLIENT_PORT) || !arrivedOnInterface(&message, index)) {
+        if (sender.sin_port != htons(DHCP_CLIENT_PORT)) {
+            continue;
+        }
+        if (!arrivedOnInterface(&message, index)) {
+            if (!reportedScopeMismatch) {
+                syslog(LOG_NOTICE, "%s ignored DHCP outside its receive scope", interface);
+                fprintf(stderr, "tetherrevdhcp: %s ignored DHCP outside its receive scope\n", interface);
+                reportedScopeMismatch = true;
+            }
             continue;
         }
         uint8_t response = buildReply(packet, (size_t)size, time(NULL), &lease, &reply);
         if (response) {
             if (sendReply(fd, &reply) < 0) {
-                socketError("sendmsg");
+                socketError(interface, "send DHCP reply");
             } else {
                 const char *type = response == OFFER ? "OFFER" : response == ACK ? "ACK" : "NAK";
+                syslog(LOG_INFO, "%s sent DHCP %s", interface, type);
                 fprintf(stderr, "tetherrevdhcp: %s %s\n", interface, type);
             }
         }
