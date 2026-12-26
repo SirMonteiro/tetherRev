@@ -8,7 +8,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = TetherRev
 TetherRev_FILES = device/src/TetherRevTweak.m
 TetherRev_CFLAGS = -fobjc-arc -Idevice/src -fno-modules
-TetherRev_FRAMEWORKS = Foundation UIKit
+TetherRev_FRAMEWORKS = Foundation
 TetherRev_LDFLAGS = -undefined dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/tweak.mk

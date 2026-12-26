@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -30,8 +31,10 @@ const (
 
 type config struct {
 	Iface     string
+	Listen    string
 	WAN       bool
 	Proxy     bool
+	ProxyOnly bool
 	Rewrite   bool
 	Adblock   bool
 	MaxImage  int
@@ -67,11 +70,21 @@ func main() {
 				os.Exit(2)
 			}
 			cfg.Iface = args[i]
+		case "--listen":
+			i++
+			if i == len(args) || args[i] == "" || args[i][0] == '-' {
+				fmt.Fprintln(os.Stderr, "--listen requires HOST:PORT")
+				os.Exit(2)
+			}
+			cfg.Listen = args[i]
 		case "--no-wan":
 			cfg.WAN = false
 		case "--wan":
 			cfg.WAN = true
 		case "--proxy":
+			cfg.Proxy = true
+		case "--proxy-only":
+			cfg.ProxyOnly = true
 			cfg.Proxy = true
 		case "--rewrite":
 			cfg.Rewrite = true
@@ -116,28 +129,104 @@ func main() {
 		}
 		return
 	}
-	if err := run(cfg); err != nil {
+	var err error
+	if cfg.ProxyOnly {
+		err = runProxyOnly(cfg)
+	} else {
+		err = run(cfg)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "tetherrev:", err)
 		os.Exit(1)
 	}
 }
 
 func usage() {
-	fmt.Println(`tetherrev - USB NCM LAN and reverse WAN helper for legacy iOS
+	fmt.Println(`tetherrev - USB NCM LAN, reverse WAN, and optional proxy helper for legacy iOS
 
 Usage:
+  tetherrev --proxy-only [--iface IFACE] [--listen IP:PORT] [--rewrite] [--adblock] [--max-image PX]
   tetherrev [--iface IFACE] [--wan|--no-wan] [--proxy] [--rewrite] [--adblock] [--max-image PX]
   tetherrev --status
   tetherrev --cleanup
 
-Defaults:
-  --wan (default): host 10.42.0.1/24, DHCP lease 10.42.0.2/24 for the iPad,
-    DNS on 10.42.0.1:53, and IPv4 NAT via the host's upstream.
-  --no-wan: LAN-only mode, host 172.20.10.3/24, iPad 172.20.10.2/24 (iPad owns DHCP).
+Modes:
+  --proxy-only (recommended with NetworkManager Shared reverse WAN):
+    Runs ONLY the HTTP proxy (default :8080) and status (:8081) on the USB
+    interface's existing IPv4 address (e.g. 10.42.0.1). Does not require root
+    and does not touch NetworkManager DHCP, DNS, IP addresses, or NAT.
 
-The optional --proxy feature is an HTTP proxy at <host>:8080 for image
-conversion / rewriting / ad blocking. It is not required for normal TCP,
-UDP, or QUIC traffic.`)
+  --wan (standalone helper without NetworkManager Shared):
+    Assigns 10.42.0.1/24, runs DHCP (lease 10.42.0.2/24), DNS (:53), and IPv4
+    NAT via the host upstream. Requires root; do not run alongside NetworkManager
+    Shared mode on the same interface.
+
+  --no-wan:
+    LAN-only mode, host 172.20.10.3/24, iPad 172.20.10.2/24 (iPad owns DHCP).`)
+}
+
+func runProxyOnly(cfg config) error {
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+
+	var iface, hostIP, listenAddr string
+	if cfg.Listen != "" {
+		host, _, err := net.SplitHostPort(cfg.Listen)
+		if err != nil {
+			return fmt.Errorf("invalid --listen %q: %w", cfg.Listen, err)
+		}
+		hostIP = host
+		listenAddr = cfg.Listen
+	} else {
+		var err error
+		iface, err = hostnet.FindInterface(cfg.Iface)
+		if err != nil {
+			return err
+		}
+		ip := hostnet.HostIPForIface(iface)
+		if ip == nil {
+			return fmt.Errorf("%s has no IPv4 address yet; activate NetworkManager Shared or pass --listen IP:PORT", iface)
+		}
+		hostIP = ip.String()
+		listenAddr = net.JoinHostPort(hostIP, "8080")
+	}
+
+	px := proxy.New(proxy.Options{
+		Addr:     listenAddr,
+		Rewrite:  cfg.Rewrite,
+		Adblock:  cfg.Adblock,
+		MaxImage: cfg.MaxImage,
+	})
+	if err := px.Start(); err != nil {
+		return err
+	}
+	defer px.Close()
+
+	statusAddr := net.JoinHostPort(hostIP, "8081")
+	started := time.Now()
+	statusSrv := &http.Server{Addr: statusAddr, Handler: proxy.StatusHandler(func() map[string]any {
+		return map[string]any{
+			"mode":      "proxy-only",
+			"iface":     iface,
+			"proxy":     px.Addr(),
+			"rewrite":   cfg.Rewrite,
+			"adblock":   cfg.Adblock,
+			"max_image": cfg.MaxImage,
+			"started":   started.Format(time.RFC3339),
+		}
+	})}
+	go statusSrv.ListenAndServe()
+	defer statusSrv.Close()
+
+	fmt.Printf("TetherRev proxy-only: http://%s (status: http://%s)\n", px.Addr(), statusAddr)
+	if iface != "" {
+		fmt.Printf("Interface: %s (%s) — NetworkManager DHCP/DNS/NAT left untouched\n", iface, hostIP)
+	}
+	fmt.Printf("Features: rewrite=%v adblock=%v max-image=%d\n", cfg.Rewrite, cfg.Adblock, cfg.MaxImage)
+	<-signals
+	fmt.Println("\nTetherRev proxy-only: stopped")
+	return nil
 }
 
 func run(cfg config) (runErr error) {
@@ -195,7 +284,7 @@ func run(cfg config) (runErr error) {
 	if cfg.WAN {
 		dhcp, err := dhcpsrv.New(iface, netip.MustParseAddr(hostIP), netip.MustParseAddr(deviceIP))
 		if err != nil {
-			return fmt.Errorf("dhcp: %w", err)
+			return fmt.Errorf("dhcp: %w (if NetworkManager Shared is active, use --proxy-only instead)", err)
 		}
 		defer dhcp.Close()
 
@@ -224,8 +313,12 @@ func run(cfg config) (runErr error) {
 	}
 
 	if cfg.Proxy || cfg.Rewrite || cfg.Adblock || cfg.MaxImage > 0 {
+		listenAddr := cfg.Listen
+		if listenAddr == "" {
+			listenAddr = hostIP + ":8080"
+		}
 		px := proxy.New(proxy.Options{
-			Addr:     hostIP + ":8080",
+			Addr:     listenAddr,
 			Rewrite:  cfg.Rewrite,
 			Adblock:  cfg.Adblock,
 			MaxImage: cfg.MaxImage,
@@ -234,7 +327,7 @@ func run(cfg config) (runErr error) {
 			return err
 		}
 		defer px.Close()
-		fmt.Printf("optional proxy: http://%s:8080\n", hostIP)
+		fmt.Printf("optional proxy: http://%s\n", px.Addr())
 	}
 
 	statusSrv := &http.Server{Addr: hostIP + ":8081", Handler: proxy.StatusHandler(func() map[string]any {

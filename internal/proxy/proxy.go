@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -26,13 +27,21 @@ type Options struct {
 type Server struct {
 	opts Options
 	srv  *http.Server
+	ln   net.Listener
 }
 
 func New(opts Options) *Server {
 	if opts.Addr == "" {
-		opts.Addr = "10.43.0.1:8080"
+		opts.Addr = "10.42.0.1:8080"
 	}
 	return &Server{opts: opts}
+}
+
+func (s *Server) Addr() string {
+	if s.ln != nil {
+		return s.ln.Addr().String()
+	}
+	return s.opts.Addr
 }
 
 func (s *Server) Start() error {
@@ -46,6 +55,12 @@ func (s *Server) Start() error {
 		ForceAttemptHTTP2: true,
 	}
 	rp := &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			req.RequestURI = ""
+			if s.opts.Rewrite || s.opts.MaxImage > 0 {
+				req.Header.Del("Accept-Encoding")
+			}
+		},
 		Transport: &rewriteRoundTripper{base: base, opts: s.opts},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			http.Error(w, "TetherRev proxy: "+err.Error(), http.StatusBadGateway)
@@ -61,6 +76,7 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("proxy listen: %w", err)
 	}
+	s.ln = ln
 	go s.srv.Serve(ln)
 	return nil
 }
@@ -99,8 +115,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 	dest := r.Host
-	if _, _, err := net.SplitHostPort(dest); err != nil {
+	host, _, err := net.SplitHostPort(dest)
+	if err != nil {
+		host = dest
 		dest += ":443"
+	}
+	if h.opts.Adblock && adblock.Blocked(host) {
+		http.Error(w, "TetherRev proxy: blocked host", http.StatusForbidden)
+		return
 	}
 	up, err := net.DialTimeout("tcp", dest, 10*time.Second)
 	if err != nil {
@@ -133,16 +155,7 @@ func StatusHandler(state func() map[string]any) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, "{")
-		first := true
-		for k, v := range state() {
-			if !first {
-				_, _ = io.WriteString(w, ",")
-			}
-			first = false
-			fmt.Fprintf(w, "%q:%q", k, fmt.Sprint(v))
-		}
-		_, _ = io.WriteString(w, "}\n")
+		_ = json.NewEncoder(w).Encode(state())
 	})
 	return mux
 }

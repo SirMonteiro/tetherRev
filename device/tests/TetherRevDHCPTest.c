@@ -64,6 +64,43 @@ static size_t wrapClientFrame(uint8_t *frame, const uint8_t srcMac[MAC_SIZE],
     return ETH_HEADER_SIZE + ipLen;
 }
 
+typedef struct {
+    size_t frames;
+    size_t dhcpReplies;
+    uint8_t lastType;
+    const uint8_t *localMac;
+    Lease lease;
+} BpfTestCtx;
+
+static void onTestFrame(const uint8_t *frame, size_t frameLen, void *rawCtx) {
+    BpfTestCtx *ctx = (BpfTestCtx *)rawCtx;
+    ctx->frames++;
+    const uint8_t *dhcp = NULL;
+    size_t dhcpLen = 0;
+    if (parseEthernetDhcpFrame(frame, frameLen, ctx->localMac, &dhcp, &dhcpLen)) {
+        Reply reply = {0};
+        uint8_t resp = buildReply(dhcp, dhcpLen, 100, &ctx->lease, &reply);
+        if (resp) {
+            ctx->dhcpReplies++;
+            ctx->lastType = resp;
+        }
+    }
+}
+
+static size_t appendDarwinBpfRecord(uint8_t *buf, size_t offset,
+                                    const uint8_t *frame, size_t frameLen) {
+    // Exact Darwin XNU DLT_EN10MB bpf_hdr: 18 bytes (bh_hdrlen = 18, NOT 20!).
+    uint32_t caplen = (uint32_t)frameLen;
+    uint32_t datalen = (uint32_t)frameLen;
+    uint16_t hdrlen = BPF_HDR_MIN_SIZE;
+    memset(buf + offset, 0, hdrlen);
+    memcpy(buf + offset + 8, &caplen, sizeof(caplen));
+    memcpy(buf + offset + 12, &datalen, sizeof(datalen));
+    memcpy(buf + offset + 16, &hdrlen, sizeof(hdrlen));
+    memcpy(buf + offset + hdrlen, frame, frameLen);
+    return offset + bpfWordAlign((size_t)hdrlen + frameLen);
+}
+
 int main(void) {
     Lease lease = {0};
     Reply reply = {0};
@@ -106,6 +143,28 @@ int main(void) {
                                   UDP_HEADER_SIZE + reply.size);
     assert(checksumFinish(udpCheck) == 0);
 
+    // Verify Darwin 18-byte bh_hdrlen BPF buffer parsing with two concatenated packets
+    // (INIT-REBOOT REQUEST matching CachyOS NetworkManager capture, then DISCOVER).
+    const uint8_t clientMac[MAC_SIZE] = {0x06, 0x54, 0x53, 0x1a, 0x89, 0xaf};
+    uint8_t rxFrame1[MAX_FRAME_SIZE];
+    uint8_t rxFrame2[MAX_FRAME_SIZE];
+    Reply initReboot = packet(REQUEST, 1, 0, LeaseAddress, 0);
+    size_t rxLen1 = wrapClientFrame(rxFrame1, clientMac, BroadcastMac, INADDR_BROADCAST,
+                                    0x4000u, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+                                    initReboot.data, initReboot.size);
+    size_t rxLen2 = wrapClientFrame(rxFrame2, clientMac, BroadcastMac, INADDR_BROADCAST,
+                                    0x4000u, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+                                    request.data, request.size);
+    uint8_t bpfBuf[4096];
+    size_t bpfLen = 0;
+    bpfLen = appendDarwinBpfRecord(bpfBuf, bpfLen, rxFrame1, rxLen1);
+    bpfLen = appendDarwinBpfRecord(bpfBuf, bpfLen, rxFrame2, rxLen2);
+    BpfTestCtx bpfCtx = {.localMac = bridgeMac};
+    assert(parseBpfBuffer(bpfBuf, bpfLen, onTestFrame, &bpfCtx) == 2);
+    assert(bpfCtx.frames == 2);
+    assert(bpfCtx.dhcpReplies == 2);
+    assert(bpfCtx.lastType == OFFER);
+
     // Broadcast-flag Discover must target L2/L3 broadcast.
     request = packet(DISCOVER, 1, 0, 0x0a2b0001, 0);
     request.data[FLAGS_OFFSET] = 0x80;
@@ -115,34 +174,24 @@ int main(void) {
     assert(memcmp(reply.destinationMac, BroadcastMac, MAC_SIZE) == 0);
     assert(getAddress(reply.data + YIADDR_OFFSET) == LeaseAddress);
 
-    // Verify Ethernet client frame parsing (with DF bit set like Linux).
-    const uint8_t clientMac[MAC_SIZE] = {0x06, 0x54, 0x53, 0x1a, 0x89, 0xaf};
-    uint8_t rxFrame[MAX_FRAME_SIZE];
-    size_t rxLen = wrapClientFrame(rxFrame, clientMac, BroadcastMac, INADDR_BROADCAST,
-                                   0x4000u, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
-                                   request.data, request.size);
+    // Reject self-sent, fragmented, wrong-port, wrong-dst, and non-IPv4 frames.
     const uint8_t *parsedDhcp = NULL;
     size_t parsedLen = 0;
-    assert(parseEthernetDhcpFrame(rxFrame, rxLen, bridgeMac, &parsedDhcp, &parsedLen));
-    assert(parsedLen == request.size);
-    assert(memcmp(parsedDhcp, request.data, request.size) == 0);
-
-    // Reject self-sent, fragmented, wrong-port, wrong-dst, and non-IPv4 frames.
-    assert(!parseEthernetDhcpFrame(rxFrame, rxLen, clientMac, &parsedDhcp, &parsedLen));
-    rxLen = wrapClientFrame(rxFrame, clientMac, BroadcastMac, INADDR_BROADCAST,
-                            0x2000u, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
-                            request.data, request.size);
-    assert(!parseEthernetDhcpFrame(rxFrame, rxLen, bridgeMac, &parsedDhcp, &parsedLen));
-    rxLen = wrapClientFrame(rxFrame, clientMac, BroadcastMac, 0xc0a80107u,
-                            0x4000u, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
-                            request.data, request.size);
-    assert(!parseEthernetDhcpFrame(rxFrame, rxLen, bridgeMac, &parsedDhcp, &parsedLen));
-    rxLen = wrapClientFrame(rxFrame, clientMac, BroadcastMac, INADDR_BROADCAST,
-                            0x4000u, 5353, DHCP_SERVER_PORT,
-                            request.data, request.size);
-    assert(!parseEthernetDhcpFrame(rxFrame, rxLen, bridgeMac, &parsedDhcp, &parsedLen));
-    putUint16(rxFrame + 12, 0x0806u);
-    assert(!parseEthernetDhcpFrame(rxFrame, rxLen, bridgeMac, &parsedDhcp, &parsedLen));
+    assert(!parseEthernetDhcpFrame(rxFrame2, rxLen2, clientMac, &parsedDhcp, &parsedLen));
+    size_t badLen = wrapClientFrame(rxFrame2, clientMac, BroadcastMac, INADDR_BROADCAST,
+                                    0x2000u, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+                                    request.data, request.size);
+    assert(!parseEthernetDhcpFrame(rxFrame2, badLen, bridgeMac, &parsedDhcp, &parsedLen));
+    badLen = wrapClientFrame(rxFrame2, clientMac, BroadcastMac, 0xc0a80107u,
+                             0x4000u, DHCP_CLIENT_PORT, DHCP_SERVER_PORT,
+                             request.data, request.size);
+    assert(!parseEthernetDhcpFrame(rxFrame2, badLen, bridgeMac, &parsedDhcp, &parsedLen));
+    badLen = wrapClientFrame(rxFrame2, clientMac, BroadcastMac, INADDR_BROADCAST,
+                             0x4000u, 5353, DHCP_SERVER_PORT,
+                             request.data, request.size);
+    assert(!parseEthernetDhcpFrame(rxFrame2, badLen, bridgeMac, &parsedDhcp, &parsedLen));
+    putUint16(rxFrame2 + 12, 0x0806u);
+    assert(!parseEthernetDhcpFrame(rxFrame2, badLen, bridgeMac, &parsedDhcp, &parsedLen));
 
     request = packet(REQUEST, 1, 0, LeaseAddress, 0x0a2b0003);
     assert(buildReply(request.data, request.size, 2, &lease, &reply) == 0);
@@ -187,6 +236,6 @@ int main(void) {
     putAddress(request.data + GIADDR_OFFSET, 0x0a2b0003);
     assert(buildReply(request.data, request.size, 72, &lease, &reply) == 0);
 
-    puts("DHCP offer, BPF framing/checksums, selection, ACK/NAK, renewal, INFORM, release, decline, and rejected packets passed");
+    puts("DHCP offer, 18-byte Darwin BPF buffer, framing/checksums, selection, ACK/NAK, renewal, INFORM, release, decline, and rejected packets passed");
     return 0;
 }

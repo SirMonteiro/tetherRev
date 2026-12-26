@@ -1,12 +1,12 @@
-# TetherRev test5 status
+# TetherRev test6 status
 
-| Check                          | Result                                                                                                                                                                                             |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Live iPad 2 root cause         | SSH verification on the `iPad2,2` (iOS 9.3.5) proved `awk` and `notifyutil` are not installed on the device, causing every `awk` call in `tetherrevd` to fail with exit 127; `/usr/libexec/bootpd` holds `udp4 *.67`, and `/dev/bpf0..3` are available. |
-| ARMv7 build and archive        | `~/theos` built `packages/com.tetherrev.tetherrev_1.0.2~test5-2+debug_iphoneos-arm.deb` (SHA-256 `80b3fafa5c4a9dd119ff3ad576d31e08bddcb3dc3f48ee1c422f865ce373b723`). |
-| Device daemon (zero `awk`)     | Replaced all `awk` usage in `tetherrevd` with POSIX `/bin/sh` + `sed` + `grep` + `head` + `tr`, verified live on the iPad 2 (`pick_iface`, `current_gateway`, `has_lan_address`) and tested locally with `awk`/`gawk` blocked in `PATH`. |
-| Netrb + MIS auth fix           | Fixed `TetherRevTweak.m` passing `NULL` for `reason` to `_NETRBClientGetGlobalServiceState`, added `[[MISManager sharedManager] authenticate]` via `WirelessModemSettings.bundle`, and added live state check + retry after boot. |
-| DHCP protocol and BPF framing  | Local C fixtures cover RFC 2131 unicast/broadcast Offer, Request, ACK/NAK, renewal, INFORM, release, decline, Ethernet/IPv4/UDP framing, IPv4/UDP checksums, and rejected frames (`172.20.10.2` -> `172.20.10.3`). |
-| Live iPad 2 upgrade test       | Ready to install `com.tetherrev.tetherrev_1.0.2~test5-2+debug_iphoneos-arm.deb` and verify live DHCP lease (`172.20.10.3`) and default NetworkManager Reverse WAN (`10.42.0.0/24`).               |
+| Check                                   | Result                                                                                                                                                                                                    |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Test5 live verification on iPad 2       | Confirmed `bridge100` receives `172.20.10.2/24`, Reverse WAN works with default NetworkManager shared (`10.42.0.0/24`), and PC DHCP Requests arrive on `bridge100`.                                       |
+| BPF DHCP root cause (Task 1)            | Darwin XNU `bsd/net/bpf.c` sets `bh_hdrlen = 18` (`SIZEOF_BPF_HDR`) for Ethernet (`18 + 14 = 32` alignment), while ARMv7 `sizeof(struct bpf_hdr)` pads to `20`, causing `test5` to drop every BPF frame.  |
+| Fixed BPF DHCP + tests (Task 1)         | `TetherRevDHCP.c` now parses `bh_hdrlen` against `BPF_HDR_MIN_SIZE = 18` with `BIOCSHDRCMPLT=1` and `LOG_NOTICE` reply logs; `TetherRevDHCPTest.c` tests multi-packet 18-byte Darwin BPF buffers.         |
+| Standalone `misd` hooks (Task 2)        | Disassembled live iOS 9.3.5 `/usr/libexec/misd` CoreTelephony call sites; added `misd` to `TetherRev.plist`, removed `UIKit` link from `TetherRev.dylib`, and hooked 10 `_CTServerConnection*` calls.     |
+| Host `--proxy-only` + bugfixes (Task 3) | Fixed nil `ReverseProxy.Director` panic, added HTTPS `CONNECT` adblock, added `--proxy-only` (no `sudo`, auto-binds live `10.42.0.1` without touching NM DHCP/DNS/NAT), and added `proxy_test.go`.        |
+| ARMv7 build and archive                 | `~/theos` built `packages/com.tetherrev.tetherrev_1.0.2~test6-1+debug_iphoneos-arm.deb` (SHA-256 `4f047b4481b0aba381a0d87a33cb40f449956eb79fd76c04ab6f62fb94544b06`).                                      |
 
-Start with the [use-case guide](use-cases.md).
+See [use-cases.md](use-cases.md) and [host.md](host.md).

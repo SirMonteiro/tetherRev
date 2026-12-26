@@ -11,6 +11,10 @@
 			<string>com.apple.springboard</string>
 			<string>com.apple.Preferences</string>
 		</array>
+		<key>Executables</key>
+		<array>
+			<string>misd</string>
+		</array>
 	</dict>
 </dict>
 </plist>

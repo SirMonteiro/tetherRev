@@ -22,6 +22,12 @@ enum {
     CHADDR_OFFSET = 28,
     MAC_SIZE = 6,
 
+    // Darwin XNU bsd/net/bpf.h SIZEOF_BPF_HDR is 18 (8B tv + 4B caplen + 4B datalen + 2B hdrlen).
+    // On ARMv7, sizeof(struct bpf_hdr) is padded to 20, whereas the kernel sets bh_hdrlen = 18
+    // for DLT_EN10MB so 18 + 14 (Ethernet) = 32 aligns the IPv4 header.
+    BPF_HDR_MIN_SIZE = 18,
+    BPF_ALIGN = 4,
+
     OPT_PAD = 0,
     OPT_MASK = 1,
     OPT_BROADCAST = 28,
@@ -406,6 +412,37 @@ static size_t buildEthernetDhcpFrame(uint8_t *frame, size_t capacity,
     return totalLen;
 }
 
+static size_t bpfWordAlign(size_t value) {
+    return (value + (BPF_ALIGN - 1u)) & ~(size_t)(BPF_ALIGN - 1u);
+}
+
+typedef void (*BpfFrameHandler)(const uint8_t *frame, size_t frameLen, void *ctx);
+
+static size_t parseBpfBuffer(const uint8_t *buffer, size_t length,
+                             BpfFrameHandler handler, void *ctx) {
+    size_t offset = 0;
+    size_t count = 0;
+    while (offset + BPF_HDR_MIN_SIZE <= length) {
+        uint32_t caplen = 0;
+        uint16_t hdrlen = 0;
+        memcpy(&caplen, buffer + offset + 8, sizeof(caplen));
+        memcpy(&hdrlen, buffer + offset + 16, sizeof(hdrlen));
+        if (hdrlen < BPF_HDR_MIN_SIZE ||
+            (size_t)hdrlen > length - offset ||
+            (size_t)caplen > length - offset - (size_t)hdrlen) {
+            break;
+        }
+        handler(buffer + offset + hdrlen, caplen, ctx);
+        count++;
+        size_t step = bpfWordAlign((size_t)hdrlen + (size_t)caplen);
+        if (!step || step > length - offset) {
+            break;
+        }
+        offset += step;
+    }
+    return count;
+}
+
 #ifndef TETHERREV_DHCP_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -425,20 +462,6 @@ static size_t buildEthernetDhcpFrame(uint8_t *frame, size_t capacity,
 
 // Darwin XNU bsd/net/bpf.h ABI definitions for iOS ARMv7.
 #define TETHERREV_DLT_EN10MB 1u
-#define TETHERREV_BPF_ALIGNMENT ((size_t)sizeof(int32_t))
-#define TETHERREV_BPF_WORDALIGN(x) (((x) + (TETHERREV_BPF_ALIGNMENT - 1u)) & ~(TETHERREV_BPF_ALIGNMENT - 1u))
-
-struct tetherrev_bpf_timeval32 {
-    int32_t tv_sec;
-    int32_t tv_usec;
-};
-
-struct tetherrev_bpf_hdr {
-    struct tetherrev_bpf_timeval32 bh_tstamp;
-    uint32_t bh_caplen;
-    uint32_t bh_datalen;
-    uint16_t bh_hdrlen;
-};
 
 struct tetherrev_bpf_insn {
     uint16_t code;
@@ -458,6 +481,7 @@ struct tetherrev_bpf_program {
 #define TETHERREV_BIOCSETIF     _IOW('B', 108, struct ifreq)
 #define TETHERREV_BIOCSRTIMEOUT _IOW('B', 109, struct timeval)
 #define TETHERREV_BIOCIMMEDIATE _IOW('B', 112, unsigned int)
+#define TETHERREV_BIOCSHDRCMPLT _IOW('B', 117, unsigned int)
 #define TETHERREV_BIOCSSEESENT  _IOW('B', 119, unsigned int)
 
 static bool preferenceEnabled(CFDictionaryRef prefs, CFStringRef key) {
@@ -586,6 +610,7 @@ static int openBpf(const char *interface, unsigned int *bufLenOut) {
         close(fd);
         return -1;
     }
+    (void)ioctl(fd, TETHERREV_BIOCSHDRCMPLT, &yes);
     (void)ioctl(fd, TETHERREV_BIOCSSEESENT, &no);
 
     // Classic BPF filter: IPv4 + UDP + unfragmented + src port 68 + dst port 67.
@@ -620,6 +645,38 @@ static int openBpf(const char *interface, unsigned int *bufLenOut) {
     return fd;
 }
 
+typedef struct {
+    int fd;
+    const char *interface;
+    const uint8_t *localMac;
+    Lease *lease;
+    uint16_t ipId;
+    uint8_t txFrame[MAX_FRAME_SIZE];
+    Reply reply;
+} BpfServeCtx;
+
+static void handleBpfFrame(const uint8_t *frame, size_t frameLen, void *rawCtx) {
+    BpfServeCtx *ctx = (BpfServeCtx *)rawCtx;
+    const uint8_t *dhcp = NULL;
+    size_t dhcpLen = 0;
+    if (!parseEthernetDhcpFrame(frame, frameLen, ctx->localMac, &dhcp, &dhcpLen)) {
+        return;
+    }
+    uint8_t response = buildReply(dhcp, dhcpLen, time(NULL), ctx->lease, &ctx->reply);
+    if (!response) {
+        return;
+    }
+    size_t txLen = buildEthernetDhcpFrame(ctx->txFrame, sizeof(ctx->txFrame),
+                                          ctx->localMac, ctx->ipId++, &ctx->reply);
+    if (!txLen || write(ctx->fd, ctx->txFrame, txLen) < 0) {
+        socketError(ctx->interface, "write BPF DHCP reply");
+        return;
+    }
+    const char *type = response == OFFER ? "OFFER" : response == ACK ? "ACK" : "NAK";
+    syslog(LOG_NOTICE, "%s sent DHCP %s via bpf", ctx->interface, type);
+    fprintf(stderr, "tetherrevdhcp: %s %s (bpf)\n", ctx->interface, type);
+}
+
 static int serveBpf(int fd, const char *interface, const uint8_t localMac[MAC_SIZE],
                     unsigned int bufLen) {
     uint8_t *buffer = malloc(bufLen);
@@ -631,9 +688,13 @@ static int serveBpf(int fd, const char *interface, const uint8_t localMac[MAC_SI
     syslog(LOG_NOTICE, "%s BPF, lease 172.20.10.3/24", interface);
 
     Lease lease = {0};
-    Reply reply;
-    uint8_t txFrame[MAX_FRAME_SIZE];
-    uint16_t ipId = 1;
+    BpfServeCtx ctx = {
+        .fd = fd,
+        .interface = interface,
+        .localMac = localMac,
+        .lease = &lease,
+        .ipId = 1,
+    };
 
     for (;;) {
         ssize_t n = read(fd, buffer, bufLen);
@@ -649,37 +710,7 @@ static int serveBpf(int fd, const char *interface, const uint8_t localMac[MAC_SI
             }
             continue;
         }
-        size_t offset = 0;
-        while (offset + sizeof(struct tetherrev_bpf_hdr) <= (size_t)n) {
-            struct tetherrev_bpf_hdr hdr;
-            memcpy(&hdr, buffer + offset, sizeof(hdr));
-            if (hdr.bh_hdrlen < sizeof(hdr) ||
-                offset + hdr.bh_hdrlen + hdr.bh_caplen > (size_t)n) {
-                break;
-            }
-            const uint8_t *dhcp = NULL;
-            size_t dhcpLen = 0;
-            if (parseEthernetDhcpFrame(buffer + offset + hdr.bh_hdrlen, hdr.bh_caplen,
-                                       localMac, &dhcp, &dhcpLen)) {
-                uint8_t response = buildReply(dhcp, dhcpLen, time(NULL), &lease, &reply);
-                if (response) {
-                    size_t txLen = buildEthernetDhcpFrame(txFrame, sizeof(txFrame),
-                                                          localMac, ipId++, &reply);
-                    if (!txLen || write(fd, txFrame, txLen) < 0) {
-                        socketError(interface, "write BPF DHCP reply");
-                    } else {
-                        const char *type = response == OFFER ? "OFFER" : response == ACK ? "ACK" : "NAK";
-                        syslog(LOG_INFO, "%s sent DHCP %s via bpf", interface, type);
-                        fprintf(stderr, "tetherrevdhcp: %s %s (bpf)\n", interface, type);
-                    }
-                }
-            }
-            size_t step = TETHERREV_BPF_WORDALIGN((size_t)hdr.bh_hdrlen + (size_t)hdr.bh_caplen);
-            if (!step || offset + step > (size_t)n) {
-                break;
-            }
-            offset += step;
-        }
+        (void)parseBpfBuffer(buffer, (size_t)n, handleBpfFrame, &ctx);
     }
     free(buffer);
     return EXIT_FAILURE;
@@ -736,8 +767,6 @@ static bool arrivedOnInterface(struct msghdr *message, unsigned int index) {
 }
 
 static ssize_t sendReply(int fd, Reply *reply) {
-    // UDP fallback uses directed subnet broadcast when client has no IPv4 yet,
-    // avoiding Darwin's limited-broadcast interface rewrite and missing ARP.
     uint32_t destinationIp = (reply->broadcast || reply->destination == LeaseAddress)
                            ? SubnetBroadcast : reply->destination;
     if (reply->data[CIADDR_OFFSET] || reply->data[CIADDR_OFFSET + 1] ||
@@ -857,7 +886,7 @@ int main(int argc, char **argv) {
                 socketError(interface, "send DHCP reply");
             } else {
                 const char *type = response == OFFER ? "OFFER" : response == ACK ? "ACK" : "NAK";
-                syslog(LOG_INFO, "%s sent DHCP %s via udp", interface, type);
+                syslog(LOG_NOTICE, "%s sent DHCP %s via udp", interface, type);
                 fprintf(stderr, "tetherrevdhcp: %s %s (udp)\n", interface, type);
             }
         }
