@@ -67,7 +67,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl dpkg fakeroot git llvm lzma perl python3 xz-utils zlib1g
+            build-essential ca-certificates curl dpkg fakeroot git libplist-utils llvm lzma perl python3 xz-utils zlib1g
 
       - name: Cache Theos, toolchain, and iPhoneOS 11.4 SDK
         id: theos-cache
@@ -132,6 +132,7 @@ jobs:
       - name: Compile and package ARMv7 .deb
         run: |
           export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+          export LD_LIBRARY_PATH="$THEOS/toolchain/linux/iphone/lib:${LD_LIBRARY_PATH:-}"
           chmod 0755 package/data/usr/bin/tetherrevd package/data/usr/bin/tetherrevctl
           make package FINALPACKAGE=1
           ./scripts/verify_deb.sh
