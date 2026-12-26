@@ -49,11 +49,12 @@ and binds to its current IPv4 address (for example `10.42.0.1:8080` and status
   before connecting). TLS MITM / CA trust injection for legacy HTTPS
   compatibility is not enabled in this proxy yet; direct TCP, UDP, and QUIC
   bypass the proxy and flow over normal IPv4 Reverse WAN routing.
-- The **Use host proxy** switch in Settings does not yet publish system-wide
-  iOS `configd` proxy keys automatically. Point a proxy-aware client, CLI tool
-  (`http_proxy=http://10.42.0.1:8080`), or iOS manual proxy setting at
-  `10.42.0.1` port `8080`, or check `http://10.42.0.1:8081/` from the iPad to
-  verify reachability.
+- The **Use host proxy** switch in **Settings -> TetherRev** (or `tetherrevctl proxy-on`)
+  probes `<gateway>:8080` in Reverse WAN mode (or `172.20.10.3:8080` in LAN mode)
+  and publishes `State:/Network/Global/Proxies` automatically while port 8080 is
+  reachable. If you stop `./build/tetherrev`, `tetherrevd` restores the previous
+  `State:/Network/Global/Proxies` state automatically. Live proxy activity prints
+  to stdout and JSON counters are available at `http://10.42.0.1:8081/`.
 
 ## Mode 2: Standalone Reverse WAN helper (without NetworkManager Shared)
 

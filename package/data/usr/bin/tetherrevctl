@@ -6,23 +6,26 @@ case "${1:-}" in
     off) key=Enabled; type=-bool; value=false ;;
     wan-on) key=WAN; type=-bool; value=true ;;
     wan-off) key=WAN; type=-bool; value=false ;;
+    proxy-on) key=Proxy; type=-bool; value=true ;;
+    proxy-off) key=Proxy; type=-bool; value=false ;;
     iface)
         case "${2:-}" in
-            ''|*[!a-z0-9]*) echo "usage: tetherrevctl iface bridge100|en2|auto" >&2; exit 2 ;;
+            ''|*[!a-z0-9]*) echo "usage: tetherrevctl iface bridge100|en1|auto" >&2; exit 2 ;;
         esac
         key=Interface; type=-string; value=$2
         ;;
     status)
-        read -r enabled wan interface <<EOF_PREFS
+        read -r enabled wan proxy interface <<EOF_PREFS
 $(/usr/bin/tetherrevdhcp --preferences)
 EOF_PREFS
-        printf 'Enabled: %s\nWAN:     %s\nIface:   %s\n' "$enabled" "$wan" "$interface"
-        ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:' || true
+        printf 'Enabled: %s\nWAN:     %s\nProxy:   %s\nIface:   %s\n' "$enabled" "$wan" "$proxy" "$interface"
+        ifconfig -a 2>/dev/null | grep -E '^[a-z0-9]+:|inet ' || true
         route -n get default 2>/dev/null || true
+        printf 'show State:/Network/Global/Proxies\n' | scutil 2>/dev/null || true
         exit 0
         ;;
     *)
-        echo "usage: tetherrevctl {on|off|wan-on|wan-off|iface <name>|status}" >&2
+        echo "usage: tetherrevctl {on|off|wan-on|wan-off|proxy-on|proxy-off|iface <name>|status}" >&2
         exit 2
         ;;
 esac

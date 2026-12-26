@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gabriel/tetherrev/internal/adblock"
@@ -22,12 +23,24 @@ type Options struct {
 	Adblock    bool
 	MaxImage   int
 	UpstreamCA string
+	Verbose    bool
+}
+
+type Stats struct {
+	Requests      int64 `json:"requests"`
+	Connects      int64 `json:"connects"`
+	Blocked       int64 `json:"blocked"`
+	ResizedImages int64 `json:"resized_images"`
 }
 
 type Server struct {
-	opts Options
-	srv  *http.Server
-	ln   net.Listener
+	opts    Options
+	srv     *http.Server
+	ln      net.Listener
+	reqs    atomic.Int64
+	conns   atomic.Int64
+	blocked atomic.Int64
+	resized atomic.Int64
 }
 
 func New(opts Options) *Server {
@@ -42,6 +55,21 @@ func (s *Server) Addr() string {
 		return s.ln.Addr().String()
 	}
 	return s.opts.Addr
+}
+
+func (s *Server) Stats() Stats {
+	return Stats{
+		Requests:      s.reqs.Load(),
+		Connects:      s.conns.Load(),
+		Blocked:       s.blocked.Load(),
+		ResizedImages: s.resized.Load(),
+	}
+}
+
+func (s *Server) logf(format string, args ...any) {
+	if s.opts.Verbose {
+		fmt.Printf("[proxy] "+format+"\n", args...)
+	}
 }
 
 func (s *Server) Start() error {
@@ -61,12 +89,13 @@ func (s *Server) Start() error {
 				req.Header.Del("Accept-Encoding")
 			}
 		},
-		Transport: &rewriteRoundTripper{base: base, opts: s.opts},
+		Transport: &rewriteRoundTripper{base: base, opts: s.opts, server: s},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			s.logf("ERROR %s %s: %v", r.Method, r.URL, err)
 			http.Error(w, "TetherRev proxy: "+err.Error(), http.StatusBadGateway)
 		},
 	}
-	h := &handler{opts: s.opts, rp: rp}
+	h := &handler{server: s, opts: s.opts, rp: rp}
 	s.srv = &http.Server{
 		Addr:              s.opts.Addr,
 		Handler:           h,
@@ -89,8 +118,9 @@ func (s *Server) Close() error {
 }
 
 type handler struct {
-	opts Options
-	rp   *httputil.ReverseProxy
+	server *Server
+	opts   Options
+	rp     *httputil.ReverseProxy
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -106,10 +136,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "TetherRev proxy: absolute URL required", http.StatusBadRequest)
 		return
 	}
+	h.server.reqs.Add(1)
 	if h.opts.Adblock && adblock.Blocked(r.URL.Hostname()) {
+		h.server.blocked.Add(1)
+		h.server.logf("ADBLOCK %s %s", r.Method, r.URL)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	h.server.logf("%s %s", r.Method, r.URL)
 	h.rp.ServeHTTP(w, r)
 }
 
@@ -120,10 +154,14 @@ func (h *handler) handleConnect(w http.ResponseWriter, r *http.Request) {
 		host = dest
 		dest += ":443"
 	}
+	h.server.conns.Add(1)
 	if h.opts.Adblock && adblock.Blocked(host) {
+		h.server.blocked.Add(1)
+		h.server.logf("ADBLOCK CONNECT %s", dest)
 		http.Error(w, "TetherRev proxy: blocked host", http.StatusForbidden)
 		return
 	}
+	h.server.logf("CONNECT %s", dest)
 	up, err := net.DialTimeout("tcp", dest, 10*time.Second)
 	if err != nil {
 		http.Error(w, "TetherRev proxy: "+err.Error(), http.StatusBadGateway)

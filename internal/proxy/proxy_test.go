@@ -90,4 +90,9 @@ func TestProxyHTTPAdblockAndImageResize(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("expected 204 for blocked domain, got %d", resp.StatusCode)
 	}
+
+	stats := srv.Stats()
+	if stats.Requests != 3 || stats.Blocked != 1 || stats.ResizedImages != 1 {
+		t.Fatalf("unexpected proxy stats: %+v", stats)
+	}
 }

@@ -197,6 +197,7 @@ func runProxyOnly(cfg config) error {
 		Rewrite:  cfg.Rewrite,
 		Adblock:  cfg.Adblock,
 		MaxImage: cfg.MaxImage,
+		Verbose:  true,
 	})
 	if err := px.Start(); err != nil {
 		return err
@@ -213,6 +214,7 @@ func runProxyOnly(cfg config) error {
 			"rewrite":   cfg.Rewrite,
 			"adblock":   cfg.Adblock,
 			"max_image": cfg.MaxImage,
+			"stats":     px.Stats(),
 			"started":   started.Format(time.RFC3339),
 		}
 	})}
@@ -312,16 +314,18 @@ func run(cfg config) (runErr error) {
 		fmt.Println("WAN: disabled (LAN-only mode)")
 	}
 
+	var px *proxy.Server
 	if cfg.Proxy || cfg.Rewrite || cfg.Adblock || cfg.MaxImage > 0 {
 		listenAddr := cfg.Listen
 		if listenAddr == "" {
 			listenAddr = hostIP + ":8080"
 		}
-		px := proxy.New(proxy.Options{
+		px = proxy.New(proxy.Options{
 			Addr:     listenAddr,
 			Rewrite:  cfg.Rewrite,
 			Adblock:  cfg.Adblock,
 			MaxImage: cfg.MaxImage,
+			Verbose:  true,
 		})
 		if err := px.Start(); err != nil {
 			return err
@@ -331,7 +335,7 @@ func run(cfg config) (runErr error) {
 	}
 
 	statusSrv := &http.Server{Addr: hostIP + ":8081", Handler: proxy.StatusHandler(func() map[string]any {
-		return map[string]any{
+		out := map[string]any{
 			"iface":    iface,
 			"host":     hostIP,
 			"device":   deviceIP,
@@ -339,6 +343,11 @@ func run(cfg config) (runErr error) {
 			"upstream": st.Upstream,
 			"started":  st.Started.Format(time.RFC3339),
 		}
+		if px != nil {
+			out["proxy"] = px.Addr()
+			out["stats"] = px.Stats()
+		}
+		return out
 	})}
 	go statusSrv.ListenAndServe()
 	defer statusSrv.Close()

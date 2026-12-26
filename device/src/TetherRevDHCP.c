@@ -451,7 +451,9 @@ static size_t parseBpfBuffer(const uint8_t *buffer, size_t length,
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <netinet/in.h>
 #include <notify.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <sys/ioccom.h>
 #include <sys/ioctl.h>
@@ -511,10 +513,55 @@ static int printPreferences(void) {
             strcpy(interface, name);
         }
     }
-    printf("%d %d %s\n", preferenceEnabled(prefs, CFSTR("Enabled")),
-           preferenceEnabled(prefs, CFSTR("WAN")), interface);
+    printf("%d %d %d %s\n", preferenceEnabled(prefs, CFSTR("Enabled")),
+           preferenceEnabled(prefs, CFSTR("WAN")),
+           preferenceEnabled(prefs, CFSTR("Proxy")), interface);
     if (plist) CFRelease(plist);
     return EXIT_SUCCESS;
+}
+
+static int probeTcp(const char *host, const char *portText) {
+    struct in_addr address;
+    if (inet_pton(AF_INET, host, &address) != 1) {
+        return EXIT_FAILURE;
+    }
+    char *end = NULL;
+    long port = strtol(portText, &end, 10);
+    if (!end || *end != '\0' || port <= 0 || port > 65535) {
+        return EXIT_FAILURE;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return EXIT_FAILURE;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(fd);
+        return EXIT_FAILURE;
+    }
+    struct sockaddr_in target = {
+        .sin_len = sizeof(target),
+        .sin_family = AF_INET,
+        .sin_port = htons((uint16_t)port),
+        .sin_addr = address,
+    };
+    int rc = connect(fd, (struct sockaddr *)&target, sizeof(target));
+    if (rc == 0) {
+        close(fd);
+        return EXIT_SUCCESS;
+    }
+    if (errno != EINPROGRESS) {
+        close(fd);
+        return EXIT_FAILURE;
+    }
+    struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+    int ready = poll(&pfd, 1, 500);
+    int err = 0;
+    socklen_t errLen = sizeof(err);
+    int ok = (ready == 1 && (pfd.revents & POLLOUT) &&
+              getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &errLen) == 0 && err == 0);
+    close(fd);
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 static void socketError(const char *interface, const char *operation) {
@@ -810,6 +857,13 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--notify")) {
         return notify_post("net.tetherrev.preferences") == NOTIFY_STATUS_OK
              ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--notify-network")) {
+        return notify_post("com.apple.system.config.network_change") == NOTIFY_STATUS_OK
+             ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 4 && !strcmp(argv[1], "--probe")) {
+        return probeTcp(argv[2], argv[3]);
     }
     if (argc != 2) {
         fprintf(stderr, "usage: tetherrevdhcp USB_INTERFACE\n");

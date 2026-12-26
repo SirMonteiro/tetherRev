@@ -1,12 +1,12 @@
-# TetherRev test6 status
+# TetherRev test7 status
 
-| Check                                   | Result                                                                                                                                                                                                    |
-| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Test5 live verification on iPad 2       | Confirmed `bridge100` receives `172.20.10.2/24`, Reverse WAN works with default NetworkManager shared (`10.42.0.0/24`), and PC DHCP Requests arrive on `bridge100`.                                       |
-| BPF DHCP root cause (Task 1)            | Darwin XNU `bsd/net/bpf.c` sets `bh_hdrlen = 18` (`SIZEOF_BPF_HDR`) for Ethernet (`18 + 14 = 32` alignment), while ARMv7 `sizeof(struct bpf_hdr)` pads to `20`, causing `test5` to drop every BPF frame.  |
-| Fixed BPF DHCP + tests (Task 1)         | `TetherRevDHCP.c` now parses `bh_hdrlen` against `BPF_HDR_MIN_SIZE = 18` with `BIOCSHDRCMPLT=1` and `LOG_NOTICE` reply logs; `TetherRevDHCPTest.c` tests multi-packet 18-byte Darwin BPF buffers.         |
-| Standalone `misd` hooks (Task 2)        | Disassembled live iOS 9.3.5 `/usr/libexec/misd` CoreTelephony call sites; added `misd` to `TetherRev.plist`, removed `UIKit` link from `TetherRev.dylib`, and hooked 10 `_CTServerConnection*` calls.     |
-| Host `--proxy-only` + bugfixes (Task 3) | Fixed nil `ReverseProxy.Director` panic, added HTTPS `CONNECT` adblock, added `--proxy-only` (no `sudo`, auto-binds live `10.42.0.1` without touching NM DHCP/DNS/NAT), and added `proxy_test.go`.        |
-| ARMv7 build and archive                 | `~/theos` built `packages/com.tetherrev.tetherrev_1.0.2~test6-1+debug_iphoneos-arm.deb` (SHA-256 `4f047b4481b0aba381a0d87a33cb40f449956eb79fd76c04ab6f62fb94544b06`).                                      |
+| Check                                   | Result                                                                                                                                                                                                 |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Live iPad 2 LAN DHCP and Reverse WAN    | Confirmed working on `iPad2,2` (iOS 9.3.5) and CachyOS with `1.0.2~test6-1+debug`: BPF DHCP assigns `172.20.10.2` / `172.20.10.3`, and default NetworkManager Shared Reverse WAN (`10.42.0.0/24`) works. |
+| System host proxy wiring (test7)        | Wired the **Use host proxy** (`Proxy`) preference end-to-end: `tetherrevdhcp --preferences` emits `Proxy`, `--probe <host> 8080` checks TCP reachability, and `tetherrevd` manages `State:/Network/Global/Proxies` plus `com.apple.system.config.network_change` with automatic restore when the host proxy stops. |
+| Host proxy observability (test7)        | Added per-request stdout logs (`[proxy] GET/CONNECT/ADBLOCK/RESIZE`) and atomic request/connect/blocked/resized counters on `http://<host>:8081/`.                                                     |
+| GitHub README                           | Rewrote [README.md](../README.md) covering architecture, BPF DHCP rationale, LAN, Reverse WAN, `--proxy-only`, CLI controls, build steps, and current limits.                                          |
+| Local test suite                        | C DHCP/BPF tests, Python daemon smoke test (including proxy probe/apply/restore with `awk` blocked), and `go test -race ./...` (including `proxy` stats) all passed.                                   |
+| ARMv7 test7 `.deb` build                | Pending host build (`cd tetherRev && THEOS=$HOME/theos ./scripts/release_local.sh`); `/home/gabriel/theos` was not mounted inside the restarted agent sandbox.                                          |
 
-See [use-cases.md](use-cases.md) and [host.md](host.md).
+See [README.md](../README.md), [use-cases.md](use-cases.md), and [host.md](host.md).

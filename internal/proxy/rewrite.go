@@ -13,8 +13,9 @@ import (
 
 // rewriteRoundTripper applies the optional response transforms.
 type rewriteRoundTripper struct {
-	base http.RoundTripper
-	opts Options
+	base   http.RoundTripper
+	opts   Options
+	server *Server
 }
 
 func (rt *rewriteRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -44,7 +45,15 @@ func (rt *rewriteRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		return resp, nil
 	}
 	if rt.opts.MaxImage > 0 && strings.HasPrefix(strings.ToLower(ct), "image/") {
+		origLen := len(body)
+		origCT := ct
 		body, ct = imageLimit(ct, body, rt.opts.MaxImage)
+		if len(body) != origLen || ct != origCT {
+			if rt.server != nil {
+				rt.server.resized.Add(1)
+				rt.server.logf("RESIZE %s (%s %dB -> %s %dB)", req.URL, origCT, origLen, ct, len(body))
+			}
+		}
 		resp.Header.Set("Content-Type", ct)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
