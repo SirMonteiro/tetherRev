@@ -67,7 +67,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl dpkg fakeroot git libxml2 llvm lzma perl python3 xz-utils zlib1g
+            build-essential ca-certificates curl dpkg fakeroot git llvm lzma perl python3 xz-utils zlib1g
 
       - name: Cache Theos, toolchain, and iPhoneOS 11.4 SDK
         id: theos-cache
